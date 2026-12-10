@@ -4,22 +4,32 @@ Backend for www.jajisinnovation.com. It replaced the old Django backend that ran
 
 | Part | Where it runs |
 |---|---|
-| API (`supabase/functions/api`) | Supabase Edge Function `api` in project **JAJIS WEBSITE** (`tbkvtcuqszgmahzswspe`) |
+| API (`supabase/functions/api`) | Supabase Edge Function `api` in project **JAJIS CARE** (`rbsuzvgvkprmfxagykhv`), schema `website` |
 | Database | Supabase Postgres (same tables as the old Django app) |
 | Admin panel (`admin/`) | Vercel project `jajis-admin` → https://jajis-admin.vercel.app |
 | Images | Cloudinary |
 | Payments / email | Razorpay / Brevo |
 
-API base URL: `https://tbkvtcuqszgmahzswspe.supabase.co/functions/v1/api/`
+API base URL: `https://rbsuzvgvkprmfxagykhv.supabase.co/functions/v1/api/`
 
 ## Deploying the API
 
 ```bash
 npm i -g supabase
 supabase login
-supabase link --project-ref tbkvtcuqszgmahzswspe
-supabase functions deploy api --no-verify-jwt
+supabase link --project-ref rbsuzvgvkprmfxagykhv
 ```
+
+Since the Supabase merge (Dec 2026) the API lives in **JAJIS CARE** next to other apps, so its tables are in the
+`website` schema, not `public`. The `api` and `feeds` functions there are deployed as a small wrapper
+(`patch.ts` + `index.ts`) that:
+
+- points `SUPABASE_DB_URL` at the same database with `search_path=website,public,extensions`, and
+- reads this app's settings (Razorpay, Brevo, Cloudinary, CORS…) from the locked table `website_private.config`,
+
+then imports this repo's code from GitHub at a pinned commit. To ship a change: push it here, then redeploy the
+wrapper with the new commit SHA in its `import(...)` line. Do **not** run `supabase functions deploy api` from this
+folder against JAJIS CARE: that would replace the wrapper and the API would look for its tables in `public`.
 
 `--no-verify-jwt` is required: the website and admin send their own `Authorization: Token …` header.
 
