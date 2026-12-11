@@ -5,16 +5,24 @@
 //   GET  /booking/status                       -> { configured }
 //   GET  /booking/centers                      -> salons that take online bookings
 //   GET  /booking/centers/:id/services         -> services, grouped by category
-//   POST /booking/start   {center_id, service_id, date, first_name, last_name, phone, email, therapist_gender}
-//                                              -> finds/creates the guest in Zenoti, opens a Zenoti booking,
-//                                                 returns our ref + free slots for that date
+//   POST /booking/code    {phone, first_name}   -> sends a 6-digit code to that number on WhatsApp
+//   POST /booking/start   {center_id, service_id, date, first_name, last_name, phone, email, therapist_gender, code}
+//                                              -> checks the WhatsApp code, finds/creates the guest in Zenoti,
+//                                                 opens a Zenoti booking, returns our ref + free slots for that date
 //   POST /booking/:ref/date {date}             -> slots for another date (same guest/service)
 //   POST /booking/:ref/confirm {slot_time, notes} -> reserves + confirms the slot; returns the appointment
 //
 // Each booking attempt is kept in api_zenoti_booking so admins can see what came in from the website.
+//
+// Spam protection (added Dec 2026 after an automated "pentest" filled RP Mall with fake appointments):
+//   - the mobile number must be proven with a WhatsApp code before anything is created in Zenoti
+//   - obviously fake numbers (9999999999, 1234567890 …) are refused
+//   - limits: codes per number / per device per hour, and at most 2 confirmed bookings per number per day
+//   - an existing Zenoti guest is only reused when the saved number matches exactly
+//   - every confirmed booking sends a WhatsApp alert to the numbers in api_booking_alert_number
 import { sql, iso } from "./db.ts";
 import { bad, EMAIL_RE, HttpError, json, notFound, type User } from "./util.ts";
-import { normalisePhone } from "./whatsapp.ts";
+import { adminNumbers, normalisePhone, sendAuthCode, sendTemplate, WA } from "./whatsapp.ts";
 
 type Ctx = { req: Request; user: User | null; params: Record<string, string>; body: () => Promise<Record<string, any>> };
 type RouteFn = (path: string, methods: Record<string, (c: Ctx) => Promise<Response> | Response>, opts?: { noAuth?: boolean }) => void;
@@ -205,7 +213,12 @@ async function findOrCreateGuest(center: any, p: { first_name: string; last_name
     if (!q) continue;
     try {
       const d = await z("GET", `/v1/guests/search?center_id=${center.id}&${q}`);
-      const g = (d?.guests ?? [])[0];
+      // Zenoti's phone search is fuzzy (9999999999 also finds 99999999997), so only reuse an exact match.
+      const g = (d?.guests ?? []).find((x: any) => {
+        if (q.startsWith("email=")) return String(x?.personal_info?.email ?? "").toLowerCase() === p.email.toLowerCase();
+        const n = String(x?.personal_info?.mobile_phone?.number ?? "").replace(/\D/g, "");
+        return n.length >= 10 && n.slice(-10) === local && (n.length === 10 || n === "91" + local || n === "0" + local);
+      });
       if (g?.id) return g.id as string;
     } catch (e) { if (!(e instanceof ZenotiError && e.status === 404)) throw e; }
   }
@@ -259,6 +272,74 @@ const refRow = async (ref: string) => {
   return r;
 };
 
+
+// ---------------------------------------------------------------- spam protection
+const CODE_TTL_MIN = 10;          // a code works for 10 minutes
+const VERIFIED_FOR_MIN = 45;      // after a correct code, the number may book for 45 minutes without a new code
+const MAX_CODES_PER_PHONE_HOUR = 3;
+const MAX_CODES_PER_IP_HOUR = 8;
+const MAX_WRONG_TRIES = 5;
+const MAX_CONFIRMED_PER_PHONE_DAY = 2;
+
+/** Numbers that are clearly made up: one digit repeated, long runs, or counting sequences. */
+export function fakeNumber(d: string): boolean {
+  if (new Set(d).size <= 2) return true;                 // 9999999999, 9898989898
+  if (/(\d)\1{7,}/.test(d)) return true;                // eight or more of the same digit in a row (real "fancy" numbers like 9387333333 still pass)
+  const up = "01234567890123456789", down = "98765432109876543210";
+  if (up.includes(d) || down.includes(d)) return true;   // 6789012345, 9876543210
+  if (up.includes(d.slice(1)) || down.includes(d.slice(1))) return true; // 7123456789
+  return false;
+}
+
+const sha = async (s: string) => {
+  const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+};
+const clientIp = (req: Request) =>
+  (req.headers.get("cf-connecting-ip") || req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",")[0] || "unknown").trim();
+const ipHash = async (req: Request) => (await sha(`${clientIp(req)}|jajis-booking`)).slice(0, 32);
+const codeHash = (phone: string, code: string) => sha(`${phone}:${code}:jajis-booking-code`);
+
+function phoneFrom(d: Record<string, any>) {
+  const digits = String(d.phone ?? "").replace(/\D/g, "").replace(/^(91|0)(?=[6-9]\d{9}$)/, "");
+  if (!/^[6-9]\d{9}$/.test(digits)) throw bad({ phone: "Please enter a valid 10-digit mobile number." });
+  if (fakeNumber(digits)) throw bad({ phone: "Please enter your real mobile number. We send a code to it on WhatsApp." });
+  return digits;
+}
+
+/** True when this number entered a correct code within the last VERIFIED_FOR_MIN minutes. */
+async function phoneVerified(phone: string) {
+  const [r] = await sql`select 1 from api_booking_code where phone = ${phone} and verified_at > now() - make_interval(mins => ${VERIFIED_FOR_MIN}) limit 1`;
+  return Boolean(r);
+}
+
+async function checkCode(phone: string, code: string) {
+  if (await phoneVerified(phone)) return;
+  const c = String(code ?? "").replace(/\D/g, "");
+  if (!/^\d{6}$/.test(c)) throw bad({ code: "Please enter the 6-digit code we sent you on WhatsApp." });
+  const [row] = await sql`select id, code_hash, tries, expires_at < now() as expired from api_booking_code
+                          where phone = ${phone} and verified_at is null order by id desc limit 1`;
+  if (!row) throw bad({ code: "Please ask for a code first." });
+  if (row.expired) throw bad({ code: "That code has expired. Please ask for a new one." });
+  if (row.tries >= MAX_WRONG_TRIES) throw bad({ code: "Too many wrong tries. Please ask for a new code." });
+  if (row.code_hash !== await codeHash(phone, c)) {
+    await sql`update api_booking_code set tries = tries + 1 where id = ${row.id}`;
+    throw bad({ code: "That code is not right. Please check WhatsApp and try again." });
+  }
+  await sql`update api_booking_code set verified_at = now() where id = ${row.id}`;
+}
+
+async function alertBooking(r: any) {
+  try {
+    const rows = await sql`select phone from api_booking_alert_number where active and (center_id is null or center_id = ${r.center_id})`;
+    const nums = [...new Set([...rows.map((x: any) => String(x.phone)), ...adminNumbers()])];
+    const when = r.slot_time ? new Date(`${String(r.slot_time).slice(0, 19)}+05:30`).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : String(r.date);
+    for (const n of nums) {
+      await sendTemplate(n, WA.bookingAlert, [r.center_name, r.service_name, [r.first_name, r.last_name].filter(Boolean).join(" "), `+91 ${r.phone}`, when]);
+    }
+  } catch (e) { console.error("booking alert failed", String(e)); }
+}
+
 function checkDate(d: unknown) {
   const s = String(d ?? "");
   if (!DATE_RE.test(s) || isNaN(Date.parse(s))) throw bad({ detail: "Please choose a valid date." });
@@ -286,25 +367,53 @@ export function zenotiRoutes(route: RouteFn) {
     catch (e) { friendly(e, "Could not load the services."); }
   } }, { noAuth: true });
 
+  // Step 1 of the customer details: prove the mobile number with a WhatsApp code.
+  route("/booking/code", { POST: async ({ req, body }) => {
+    const d = await body();
+    const phone = phoneFrom(d);
+    if (await phoneVerified(phone)) return json({ verified: true });
+    const ip = await ipHash(req);
+    const [{ byPhone, byIp, last }] = await sql`select
+        count(*) filter (where phone = ${phone})::int as "byPhone",
+        count(*) filter (where ip_hash = ${ip})::int as "byIp",
+        max(created_at) filter (where phone = ${phone}) as last
+      from api_booking_code where created_at > now() - interval '1 hour' and (phone = ${phone} or ip_hash = ${ip})`;
+    if (last && Date.now() - new Date(last).getTime() < 45_000) throw new HttpError(429, { detail: "We just sent a code. Please wait a moment before asking again." });
+    if (byPhone >= MAX_CODES_PER_PHONE_HOUR || byIp >= MAX_CODES_PER_IP_HOUR) throw new HttpError(429, { detail: "Too many code requests. Please try again later or call the salon." });
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+    const sent = await sendAuthCode(phone, WA.bookingCode, code);
+    if (!sent.ok) {
+      console.error("booking code not sent", sent.error);
+      throw new HttpError(502, { detail: "We couldn't send a WhatsApp code to that number. Please check it's on WhatsApp, or call the salon to book." });
+    }
+    await sql`insert into api_booking_code (phone, code_hash, ip_hash, expires_at)
+              values (${phone}, ${await codeHash(phone, code)}, ${ip}, now() + make_interval(mins => ${CODE_TTL_MIN}))`;
+    return json({ sent: true, expires_in: CODE_TTL_MIN * 60 });
+  } }, { noAuth: true });
+
   route("/booking/start", { POST: async ({ body }) => {
     const d = await body();
     const errors: Record<string, string> = {};
     const first = String(d.first_name ?? "").trim().slice(0, 60);
     const last = String(d.last_name ?? "").trim().slice(0, 60);
     const email = String(d.email ?? "").trim().toLowerCase().slice(0, 254);
-    const phoneDigits = String(d.phone ?? "").replace(/\D/g, "").replace(/^(91|0)(?=[6-9]\d{9}$)/, "");
+    let phoneDigits = "";
+    try { phoneDigits = phoneFrom(d); } catch (e) { Object.assign(errors, (e as HttpError).body as object); }
     if (!first) errors.first_name = "Please enter your name.";
-    if (!/^[6-9]\d{9}$/.test(phoneDigits)) errors.phone = "Please enter a valid 10-digit mobile number.";
     if (email && !EMAIL_RE.test(email)) errors.email = "Please enter a valid email.";
     if (Object.keys(errors).length) throw bad(errors);
+    await checkCode(phoneDigits, d.code);
     const date = checkDate(d.date);
     const gender = [0, 1, 2].includes(Number(d.therapist_gender)) ? Number(d.therapist_gender) : 0;
     const centerId = String(d.center_id ?? ""), serviceId = String(d.service_id ?? "");
     if (!ID_RE.test(centerId) || !ID_RE.test(serviceId)) throw bad({ detail: "Please choose a salon and a service." });
 
-    // basic abuse guard: max 15 starts per phone per hour
-    const [{ n }] = await sql`select count(*)::int n from api_zenoti_booking where phone = ${phoneDigits} and created_at > now() - interval '1 hour'`;
-    if (n >= 15) throw new HttpError(429, { detail: "Too many attempts. Please try again later or call the salon." });
+    // abuse guards: starts per number per hour, confirmed bookings per number per day
+    const [{ n, booked }] = await sql`select count(*)::int n, count(*) filter (where status = 'confirmed')::int booked
+      from api_zenoti_booking where phone = ${phoneDigits} and created_at > now() - interval '24 hours'
+        and (status = 'confirmed' or created_at > now() - interval '1 hour')`;
+    if (booked >= MAX_CONFIRMED_PER_PHONE_DAY) throw new HttpError(429, { detail: "You already have 2 appointments booked today from this number. To book more, please call the salon." });
+    if (n >= 10) throw new HttpError(429, { detail: "Too many attempts. Please try again later or call the salon." });
 
     try {
       const center = (await centers()).find((x) => x.id === centerId);
@@ -338,6 +447,9 @@ export function zenotiRoutes(route: RouteFn) {
   route("/booking/:ref/confirm", { POST: async ({ params, body }) => {
     const r = await refRow(params.ref);
     if (r.status === "confirmed") return json(confirmedJson(r));
+    const [{ booked }] = await sql`select count(*)::int booked from api_zenoti_booking
+      where phone = ${r.phone} and status = 'confirmed' and created_at > now() - interval '24 hours'`;
+    if (booked >= MAX_CONFIRMED_PER_PHONE_DAY) throw new HttpError(429, { detail: "You already have 2 appointments booked today from this number. To book more, please call the salon." });
     const d = await body();
     const slot = String(d.slot_time ?? "").slice(0, 19);
     if (!SLOT_RE.test(slot) || !slot.startsWith(String(r.date).slice(0, 10))) throw bad({ detail: "Please choose a time." });
@@ -354,6 +466,7 @@ export function zenotiRoutes(route: RouteFn) {
       const [row] = await sql`update api_zenoti_booking set status = 'confirmed', slot_time = ${slot}, notes = ${notes || null},
           invoice_id = ${inv?.invoice_id ?? inv?.id ?? null}, appointment_id = ${appt}, updated_at = now()
         where ref = ${r.ref} returning *`;
+      await alertBooking(row);
       return json(confirmedJson(row));
     } catch (e) {
       await sql`update api_zenoti_booking set status = 'failed', error = ${String((e as any)?.detail ?? (e as any)?.message ?? e).slice(0, 500)}, updated_at = now() where ref = ${r.ref}`.catch(() => {});

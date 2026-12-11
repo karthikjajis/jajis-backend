@@ -16,6 +16,8 @@ const LANG = Deno.env.get("WHATSAPP_TEMPLATE_LANG") ?? "en";
 const GRAPH = "https://graph.facebook.com/v21.0";
 
 export const WA = {
+  bookingCode: Deno.env.get("WHATSAPP_BOOKING_CODE_TEMPLATE") ?? "jajis_booking_code",
+  bookingAlert: Deno.env.get("WHATSAPP_BOOKING_ALERT_TEMPLATE") ?? "website_booking_alert",
   order: Deno.env.get("WHATSAPP_ORDER_TEMPLATE") ?? "order_confirmation",
   admin: Deno.env.get("WHATSAPP_ADMIN_TEMPLATE") ?? "new_order_alert",
   shipped: Deno.env.get("WHATSAPP_SHIPPED_TEMPLATE") ?? "order_shipped",
@@ -63,6 +65,38 @@ export async function sendTemplate(to: string | null | undefined, template: stri
     return { ok: true, status: r.status, id: body?.messages?.[0]?.id };
   } catch (e) {
     console.error("WhatsApp send failed:", e);
+    return { ok: false, error: String(e) };
+  }
+}
+
+/** Send a one-time code with a Meta "authentication" template (body {{1}} = code, plus the copy-code button). */
+export async function sendAuthCode(to: string | null | undefined, template: string, code: string, lang = LANG): Promise<WaResult> {
+  if (!whatsappConfigured()) return { ok: false, error: "WhatsApp is not set up yet." };
+  const num = normalisePhone(to);
+  if (!num) return { ok: false, error: `Not a valid phone number: ${to ?? "(none)"}` };
+  try {
+    const r = await fetch(`${GRAPH}/${PHONE_ID}/messages`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messaging_product: "whatsapp", to: num, type: "template",
+        template: {
+          name: template, language: { code: lang },
+          components: [
+            { type: "body", parameters: [{ type: "text", text: code }] },
+            { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: code }] },
+          ],
+        },
+      }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      console.error(`WhatsApp code error (${template} → ${num}): ${r.status} - ${JSON.stringify(body)}`);
+      return { ok: false, status: r.status, error: body?.error?.message || `HTTP ${r.status}` };
+    }
+    return { ok: true, status: r.status, id: body?.messages?.[0]?.id };
+  } catch (e) {
+    console.error("WhatsApp code send failed:", e);
     return { ok: false, error: String(e) };
   }
 }
