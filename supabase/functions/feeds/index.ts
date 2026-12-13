@@ -10,10 +10,15 @@ const url = Deno.env.get("SUPABASE_DB_URL") ?? Deno.env.get("DATABASE_URL");
 if (!url) throw new Error("SUPABASE_DB_URL is not set");
 const sql = postgres(url, { prepare: false, max: 2, idle_timeout: 20 });
 
+const memo = new Map<string, { at: number; body: string }>();
+
 const STATIC_PAGES = [
   ["/", "1.0"],
   ["/products", "0.9"],
   ["/kollam", "0.9"],
+  ["/trivandrum", "0.9"],
+  ["/price-list", "0.8"],
+  ["/spa-kollam", "0.8"],
   ["/skin-hair-clinic", "0.9"],
   ["/book", "0.9"],
   ["/salons", "0.8"],
@@ -124,13 +129,20 @@ Deno.serve(async (req) => {
   const path = new URL(req.url).pathname.replace(/^\/functions\/v1/, "").replace(/^\/feeds/, "");
   try {
     let body: string;
-    if (path === "/sitemap.xml") body = await sitemap();
-    else if (path === "/google-products.xml") body = await merchantFeed();
-    else return new Response("Not found", { status: 404 });
+    if (path === "/sitemap.xml" || path === "/google-products.xml") {
+      // Keep each feed for an hour in a warm instance so Google gets it instantly.
+      const hit = memo.get(path);
+      if (hit && Date.now() - hit.at < 3600_000) body = hit.body;
+      else {
+        body = path === "/sitemap.xml" ? await sitemap() : await merchantFeed();
+        memo.set(path, { at: Date.now(), body });
+      }
+    } else return new Response("Not found", { status: 404 });
     return new Response(body, {
       headers: {
         "content-type": "application/xml; charset=utf-8",
-        "cache-control": "public, max-age=3600",
+        // s-maxage lets Vercel's CDN keep a copy, so most fetches never reach the function.
+        "cache-control": "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400",
         "access-control-allow-origin": "*",
       },
     });
