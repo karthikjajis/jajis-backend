@@ -63,7 +63,7 @@ const inr = (v: string) => `${Number(v).toFixed(2)} INR`;
 
 async function products() {
   return await sql`
-    select p.id, p.title, p.description, p.brand, p.image1, p.image2, p.image3, p.image4,
+    select p.id, p.slug, p.title, p.description, p.brand, p.image1, p.image2, p.image3, p.image4,
            coalesce(p.updated_at, p.created_at) as updated, c.name as category,
            v.id as variant_id, v.quantity_label, v.mrp::text as mrp, v.price::text as price, v.stock, v.sku,
            count(*) over (partition by p.id) as variant_count
@@ -74,7 +74,7 @@ async function products() {
 }
 
 async function sitemap() {
-  const rows = await sql`select id, coalesce(updated_at, created_at) as updated from app_product order by id`;
+  const rows = await sql`select id, slug, coalesce(updated_at, created_at) as updated from app_product order by id`;
   const jobs = await sql`select id, title, coalesce(updated_at, created_at) as updated from app_job
     where is_active and (valid_through is null or valid_through >= (now() at time zone 'Asia/Kolkata')::date) order by id`.catch(() => []);
   const urls = [
@@ -82,7 +82,7 @@ async function sitemap() {
     ...jobs.map((j) => `<url><loc>${SITE}/careers/${jobSlug(j.id, j.title)}</loc><lastmod>${new Date(j.updated).toISOString().slice(0, 10)}</lastmod><priority>0.8</priority></url>`),
     ...rows.map(
       (r) =>
-        `<url><loc>${SITE}/product/${r.id}</loc>${
+        `<url><loc>${SITE}/product/${r.slug || r.id}</loc>${
           r.updated ? `<lastmod>${new Date(r.updated).toISOString().slice(0, 10)}</lastmod>` : ""
         }<priority>0.8</priority></url>`,
     ),
@@ -104,7 +104,7 @@ async function merchantFeed() {
   ${multi ? `<g:item_group_id>JAJIS-P${r.id}</g:item_group_id>` : ""}
   <g:title>${esc(plain(title).slice(0, 150))}</g:title>
   <g:description>${esc(plain(r.description || r.title).slice(0, 5000))}</g:description>
-  <g:link>${SITE}/product/${r.id}</g:link>
+  <g:link>${SITE}/product/${r.slug || r.id}</g:link>
   ${imgs[0] ? `<g:image_link>${esc(imgs[0])}</g:image_link>` : ""}
   ${imgs.slice(1).map((u) => `<g:additional_image_link>${esc(u)}</g:additional_image_link>`).join("")}
   <g:availability>${Number(r.stock) > 0 ? "in_stock" : "out_of_stock"}</g:availability>

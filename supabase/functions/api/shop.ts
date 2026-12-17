@@ -41,7 +41,7 @@ export async function verifyWebhookSignature(secret: string, raw: Uint8Array, si
 }
 
 // ------------------------------------------------------------------ serializers
-const productMini = (p: any) => ({ id: p.product_id, title: p.title, brand: p.brand, image1: img(p.image1) });
+const productMini = (p: any) => ({ id: p.product_id, slug: p.slug ?? null, title: p.title, brand: p.brand, image1: img(p.image1) });
 
 /** ProductVariantSerializer */
 export const variantJson = (v: any) => ({
@@ -52,7 +52,7 @@ export const variantJson = (v: any) => ({
 export async function variantsByProduct(productIds: number[]) {
   if (!productIds.length) return new Map<number, any[]>();
   const rows = await sql`
-    select v.id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.title, p.brand, p.image1
+    select v.id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.slug, p.title, p.brand, p.image1
     from app_productvariant v join app_product p on p.id = v.product_id
     where v.product_id in ${sql(productIds)} order by v.id`;
   const m = new Map<number, any[]>();
@@ -66,7 +66,7 @@ export async function variantsByProduct(productIds: number[]) {
 /** ProductListSerializer / ProductDetailSerializer */
 export function productJson(p: any, variants: any[], detail = false) {
   const o: any = {
-    id: p.id, title: p.title, brand: p.brand,
+    id: p.id, slug: p.slug ?? null, title: p.title, brand: p.brand,
     image1: img(p.image1), image2: img(p.image2), image3: img(p.image3), image4: img(p.image4),
     category: { id: p.category_id, name: p.category_name },
     category_name: p.category_name,
@@ -84,7 +84,7 @@ export const addressJson = (a: any) => a ? ({
 
 /** Line items (cart / wishlist / order) with variant + product info. */
 const LINE_SELECT = sql`
-  v.id as v_id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.title, p.brand, p.image1`;
+  v.id as v_id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.slug, p.title, p.brand, p.image1`;
 const lineVariant = (r: any) => variantJson({ ...r, id: r.v_id });
 
 export async function cartJson(userId: number) {

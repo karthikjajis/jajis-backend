@@ -270,8 +270,12 @@ route("/products", { GET: async ({ req }) => {
 } });
 
 route("/products/:id", { GET: async ({ params }) => {
-  if (!/^\d+$/.test(params.id)) throw notFound();
-  const [p] = await sql`select p.*, c.name as category_name from app_product p join app_category c on c.id = p.category_id where p.id = ${Number(params.id)}`;
+  // A product can be looked up by its number (old links) or its short name (slug).
+  const key = String(params.id ?? "").toLowerCase();
+  if (!/^\d+$/.test(key) && !/^[a-z0-9-]{1,80}$/.test(key)) throw notFound();
+  const [p] = /^\d+$/.test(key)
+    ? await sql`select p.*, c.name as category_name from app_product p join app_category c on c.id = p.category_id where p.id = ${Number(key)}`
+    : await sql`select p.*, c.name as category_name from app_product p join app_category c on c.id = p.category_id where p.slug = ${key}`;
   if (!p) throw notFound("Product not found");
   const vmap = await variantsByProduct([p.id]);
   return json(productJson(p, vmap.get(p.id) ?? [], true));
@@ -441,7 +445,7 @@ route("/variants/lookup", { POST: async ({ body }) => {
   const d = await body();
   const ids = [...new Set((Array.isArray(d.ids) ? d.ids : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0))].slice(0, 100);
   if (!ids.length) return json([]);
-  const rows = await sql`select v.id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.title, p.brand, p.image1
+  const rows = await sql`select v.id, v.quantity_label, v.mrp, v.price, v.stock, v.sku, v.product_id, p.slug, p.title, p.brand, p.image1
                          from app_productvariant v join app_product p on p.id = v.product_id where v.id in ${sql(ids)}`;
   return json(rows.map(variantJson));
 } });
