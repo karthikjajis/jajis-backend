@@ -160,7 +160,17 @@ Thank you for shopping with us.
                 </p>
             </td>
         </tr>`);
-  return send([user.email, FROM], `Order Confirmation – Order #${order.id}`, text, html);
+  const customer = await send([user.email, FROM], `Order Confirmation – Order #${order.id}`, text, html);
+  // Separate alert to the owner (ADMIN_NOTIFY_EMAIL, default managingdirector@jajis.in) for every new paid order.
+  const where = [a.city, a.state].filter(Boolean).join(", ");
+  const alert = await send(
+    [ADMIN_EMAIL],
+    `🛒 New website order #${order.id} – ₹${order.total_amount} – ${name}${where ? ` (${where})` : ""}`,
+    `New paid order on jajisinnovation.com\n\n${text}\n\nCustomer email: ${user.email ?? "-"}`,
+    html.replace("Payment Successful 🎉", `New order #${order.id} 🛒`).replace("Thank you for your purchase", `From ${esc(name)} · ${esc(user.email ?? "")} · ${esc(a.phone ?? "")}`),
+  );
+  if (!alert.ok) console.error(`Owner order alert email failed for order #${order.id}:`, alert.error);
+  return customer;
 }
 
 // ------------------------------------------------------------------ password reset OTP
