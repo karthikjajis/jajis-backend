@@ -18,6 +18,9 @@ const GRAPH = "https://graph.facebook.com/v21.0";
 export const WA = {
   bookingCode: Deno.env.get("WHATSAPP_BOOKING_CODE_TEMPLATE") ?? "jajis_booking_code",
   bookingAlert: Deno.env.get("WHATSAPP_BOOKING_ALERT_TEMPLATE") ?? "website_booking_alert",
+  // full details: client gets the confirmation, owners get a full copy (falls back to bookingAlert until approved)
+  bookingConfirmed: Deno.env.get("WHATSAPP_BOOKING_CONFIRMED_TEMPLATE") ?? "website_booking_confirmed",
+  bookingCopy: Deno.env.get("WHATSAPP_BOOKING_COPY_TEMPLATE") ?? "website_booking_copy",
   order: Deno.env.get("WHATSAPP_ORDER_TEMPLATE") ?? "order_confirmation",
   admin: Deno.env.get("WHATSAPP_ADMIN_TEMPLATE") ?? "new_order_alert",
   shipped: Deno.env.get("WHATSAPP_SHIPPED_TEMPLATE") ?? "order_shipped",

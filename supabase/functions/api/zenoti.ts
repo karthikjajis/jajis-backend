@@ -490,13 +490,38 @@ async function checkCode(phone: string, code: string) {
   await sql`update api_booking_code set verified_at = now() where id = ${row.id}`;
 }
 
+// Phone shown to the client in the confirmation ("to change or cancel, call ...").
+const SALON_PHONE: Record<string, string> = {
+  "2aafbfba-1e55-42bd-8c9b-4407b2b2595c": "+91 79029 06906", // RP Mall
+  "d7373576-5519-4cb4-a344-8616e6dcbae2": "+91 97440 12345", // Polayathodu
+  "b91d5d8c-8353-4c83-b024-dc26a7e26249": "+91 70346 24625", // Karunagappally
+  "4733307c-c100-4923-8034-4b4cacef1249": "+91 92072 09207", // Trivandrum
+};
 async function alertBooking(r: any) {
+  const at = r.slot_time ? new Date(`${String(r.slot_time).slice(0, 19)}+05:30`) : null;
+  const fmt = (o: Intl.DateTimeFormatOptions) => at ? at.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", ...o }) : String(r.date).slice(0, 10);
+  const when = fmt({ weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  const name = [r.first_name, r.last_name].filter(Boolean).join(" ");
+  const service = r.duration ? `${r.service_name} (${r.duration} min)` : r.service_name;
+  const price = r.price === null || r.price === undefined ? "Ask at the salon" : `From ₹${Number(r.price).toLocaleString("en-IN")}`;
+  const stylist = r.therapist_name || "Any available stylist";
+  // 1) the client
+  try {
+    const res = await sendTemplate(r.phone, WA.bookingConfirmed, [
+      r.first_name || "there", r.center_name, service, stylist,
+      fmt({ weekday: "long", day: "numeric", month: "long", year: "numeric" }),
+      at ? fmt({ hour: "numeric", minute: "2-digit" }).toUpperCase() : "-",
+      `${price} (pay at the salon)`, SALON_PHONE[r.center_id] ?? "+91 79029 06906",
+    ]);
+    if (!res.ok) console.error("client booking confirmation failed", res.error);
+  } catch (e) { console.error("client booking confirmation failed", String(e)); }
+  // 2) owners / branch alert numbers: a full copy
   try {
     const rows = await sql`select phone from api_booking_alert_number where active and (center_id is null or center_id = ${r.center_id})`;
     const nums = [...new Set([...rows.map((x: any) => String(x.phone)), ...adminNumbers()])];
-    const when = r.slot_time ? new Date(`${String(r.slot_time).slice(0, 19)}+05:30`).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : String(r.date);
     for (const n of nums) {
-      await sendTemplate(n, WA.bookingAlert, [r.center_name, r.therapist_name ? `${r.service_name} · with ${r.therapist_name}` : r.service_name, [r.first_name, r.last_name].filter(Boolean).join(" "), `+91 ${r.phone}`, when]);
+      const res = await sendTemplate(n, WA.bookingCopy, [name, `+91 ${r.phone}`, r.center_name, service, stylist, when, price]);
+      if (!res.ok) await sendTemplate(n, WA.bookingAlert, [r.center_name, r.therapist_name ? `${r.service_name} · with ${r.therapist_name}` : r.service_name, name, `+91 ${r.phone}`, when]);
     }
   } catch (e) { console.error("booking alert failed", String(e)); }
 }
