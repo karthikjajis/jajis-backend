@@ -264,13 +264,25 @@ function serviceTiers(svc: { name: string; category?: string; for_whom?: string 
   return null;
 }
 const normName = (x: string) => String(x ?? "").toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim();
-/** Stylists for this service, in the order to try, grouped by tier. Empty when we can't tell (then Zenoti picks). */
-/** Zenoti stylists for a service who actually did this kind of service (>= 3 in the last 6 months) at this branch. */
+// Who may take a service (rebuilt every night from the last 6 months of bills):
+//  1. Gents hair stylists never get women's hair services, ladies stylists never get men's hair services.
+//  2. The stylist must have actually done THIS service (its skill group) at least MIN_DONE times in 6 months.
+//     Only if nobody at the branch qualifies (a new or rare service) do we fall back to people who did
+//     at least MIN_DONE services of the same category.
+const MIN_DONE = 5;
+async function skillRows(): Promise<any[]> {
+  return cached("skills", 10 * 60_000, async () =>
+    [...await sql`select staff_name, center_id, skill_group, category, done from api_stylist_skill`]);
+}
 async function qualifiedStylists(centerId: string, svc: any) {
-  const [online, roles] = await Promise.all([
+  const [online, roles, skills, menu] = await Promise.all([
     stylists(centerId, svc.id),
     sql`select staff_name, role, cats, total from api_stylist_role where center_id = ${centerId} and active`,
+    skillRows(), menuRows(),
   ]);
+  const m = menu.find((r) => r.zenoti_service_id === svc.id);
+  const group = m?.skill_group ?? m?.name ?? svc.name;
+  const category = m?.category ?? svc.category;
   // match Zenoti display names ("Ashik") to billing names ("MUHAMMAD ASHIK") by full name or any distinctive word
   const index = new Map<string, any>(), clash = new Set<string>();
   for (const r of roles as any[]) {
@@ -285,16 +297,24 @@ async function qualifiedStylists(centerId: string, svc: any) {
     for (const w of n.split(" ")) if (w.length >= 3 && index.has(w) && !clash.has(w)) return index.get(w);
     return null;
   };
-  return online
-    .map((t) => { const r = match(t.name); return { ...t, role: r?.role as string | undefined, done: Number(r?.cats?.[svc.category] ?? 0), total: Number(r?.total ?? 0) }; })
-    .filter((t) => {
-      if (!t.role) return false;
-      // hair services: decided by role (gents / ladies stylists and unisex)
-      const tiers = serviceTiers(svc);
-      if (tiers) return tiers.includes(t.role);
-      // other services: a real part of their work — at least 5 of this kind and 3% of everything they did
-      return t.done >= 5 && t.done >= 0.03 * t.total;
-    });
+  // a person's skill counts wherever they billed it (staff move between branches)
+  const doneOf = (billing: string, pred: (k: any) => boolean) => {
+    const n = normName(billing);
+    return skills.filter((k) => normName(k.staff_name) === n && pred(k)).reduce((a, k) => a + Number(k.done), 0);
+  };
+  const tiers = serviceTiers({ name: svc.name, category, for_whom: m?.for_whom ?? svc.for_whom });
+  const forMen = tiers?.[0] === "gents", forWomen = tiers?.[0] === "ladies";
+  const people = online
+    .map((t) => {
+      const r = match(t.name);
+      return { ...t, role: r?.role as string | undefined, billing: r?.staff_name as string | undefined,
+        done: r ? doneOf(r.staff_name, (k) => k.skill_group === group) : 0,
+        catDone: r ? doneOf(r.staff_name, (k) => k.category === category) : 0 };
+    })
+    .filter((t) => t.role && !(forMen && t.role === "ladies") && !(forWomen && t.role === "gents"));
+  const exact = people.filter((t) => t.done >= MIN_DONE);
+  if (exact.length) return exact;
+  return people.filter((t) => t.catDone >= MIN_DONE).map((t) => ({ ...t, done: t.catDone }));
 }
 async function allocationTiers(centerId: string, svc: any, date: string) {
   const q = await qualifiedStylists(centerId, svc);
@@ -302,8 +322,12 @@ async function allocationTiers(centerId: string, svc: any, date: string) {
   const day = Number(date.replace(/-/g, "")) || 0;
   const rotate = <T,>(l: T[]) => { const k = l.length ? day % l.length : 0; return [...l.slice(k), ...l.slice(0, k)]; };
   const tiers = serviceTiers(svc);
-  // hair: gents (or ladies) stylists first, then unisex. Other services: everyone who does them, busiest-at-it first, rotated daily.
-  if (tiers) return tiers.map((role) => rotate(q.filter((t) => t.role === role))).filter((l) => l.length);
+  // hair: the gents (or ladies) specialists first, then unisex, then anyone else who has done it. Rotated daily.
+  if (tiers) {
+    const order = [...tiers, "__rest"];
+    return order.map((role) => rotate(q.filter((t) => role === "__rest" ? !tiers.includes(t.role!) : t.role === role)
+      .sort((a, b) => b.done - a.done))).filter((l) => l.length);
+  }
   return [rotate([...q].sort((a, b) => b.done - a.done))];
 }
 /** Open one Zenoti booking per candidate stylist and give each time to the first stylist (in tier order) who is free then. */
