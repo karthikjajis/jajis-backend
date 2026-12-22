@@ -144,6 +144,13 @@ function centerName(c: any, city: string | null) {
 const HIDDEN_CENTER = /warehouse|store ?room|head ?office|\btest\b|training/i;
 const pick = (...vals: any[]) => vals.find((v) => v !== undefined && v !== null && v !== "");
 
+const CENTER_ORDER = [
+  "2aafbfba-1e55-42bd-8c9b-4407b2b2595c", // RP Mall
+  "d7373576-5519-4cb4-a344-8616e6dcbae2", // Polayathodu
+  "b91d5d8c-8353-4c83-b024-dc26a7e26249", // Karunagappally
+  "4733307c-c100-4923-8034-4b4cacef1249", // Trivandrum
+];
+const centerRank = (id: string) => { const i = CENTER_ORDER.indexOf(id); return i < 0 ? 99 : i; };
 async function centers() {
   return cached("centers", 10 * 60_000, async () => {
     const d = await z("GET", "/v1/centers?expand=working_hours");
@@ -165,7 +172,8 @@ async function centers() {
           country_id: pick(a.country_id, c.country?.id, c.country_id) ?? null,
         };
       })
-      .sort((x, y) => x.name.localeCompare(y.name));
+      // own Kollam branches first (RP Mall, Polayathodu), then Karunagappally, Trivandrum, then franchises
+      .sort((x, y) => centerRank(x.id) - centerRank(y.id) || x.name.localeCompare(y.name));
   });
 }
 
