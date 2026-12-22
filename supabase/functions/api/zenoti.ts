@@ -216,8 +216,13 @@ async function services(centerId: string) {
     out.push({ id: s.id, name: m.name, description: m.description || s.description || null, category: m.category,
       for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price: zPrice(s), price_from: !!m.price_from, _sort: m.sort ?? 0 });
   }
+  // Best-selling first: categories by total sales of their services, then services by their own sales.
+  const sold = new Map<string, number>(), catSold = new Map<string, number>();
+  for (const r of rows) if (r.zenoti_service_id) sold.set(r.zenoti_service_id, Number(r.units_12m ?? 0));
+  for (const s of out) catSold.set(s.category, (catSold.get(s.category) ?? 0) + (sold.get(s.id) ?? 0));
   return out
-    .sort((a, b) => menuOrder(a.category) - menuOrder(b.category) || a._sort - b._sort || a.name.localeCompare(b.name))
+    .sort((a, b) => (catSold.get(b.category) ?? 0) - (catSold.get(a.category) ?? 0) || menuOrder(a.category) - menuOrder(b.category)
+      || (sold.get(b.id) ?? 0) - (sold.get(a.id) ?? 0) || a._sort - b._sort || a.name.localeCompare(b.name))
     .map(({ _sort, ...s }) => s);
 }
 
