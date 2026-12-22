@@ -229,7 +229,7 @@ async function services(centerId: string) {
 
 // Stylists who do a service at a center and are switched on for online booking in Zenoti (cached 10 min).
 const NOT_A_PERSON = /manager|bridal|admin|reception|front ?office|test|trainee|warehouse|jajis|jaji's/i;
-async function stylists(centerId: string, serviceId: string): Promise<{ id: string; name: string; gender: string | null }[]> {
+async function stylists(centerId: string, serviceId: string): Promise<{ id: string; name: string; full: string; gender: string | null }[]> {
   return cached(`stylists:${centerId}:${serviceId}`, 10 * 60_000, async () => {
     const d = await z("GET", `/v1/centers/${centerId}/services/${serviceId}/therapists`);
     const list: any[] = Array.isArray(d?.therapists) ? d.therapists : d?.therapists ? [d.therapists] : [];
@@ -240,7 +240,8 @@ async function stylists(centerId: string, serviceId: string): Promise<{ id: stri
         const name = String(pick(t.nick_name, t.display_name, [t.FirstName ?? t.first_name, t.last_name].filter((x: string) => x && x !== ".").join(" ")) ?? "")
           .replace(/[\s.,]+$/, "").replace(/\s+/g, " ").trim();
         const g = String(t.gender ?? "").toLowerCase();
-        return { id: String(t.id), name: prettyName(name), gender: g.startsWith("f") || g === "2" ? "female" : g.startsWith("m") || g === "1" ? "male" : null };
+        const full = [t.FirstName ?? t.first_name, t.last_name ?? t.LastName].filter((x: string) => x && x !== ".").join(" ");
+        return { id: String(t.id), name: prettyName(name), full, gender: g.startsWith("f") || g === "2" ? "female" : g.startsWith("m") || g === "1" ? "male" : null };
       })
       .filter((t) => t.name && !NOT_A_PERSON.test(t.name) && !seen.has(t.name.toLowerCase()) && seen.add(t.name.toLowerCase()))
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -306,7 +307,7 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   const forMen = tiers?.[0] === "gents", forWomen = tiers?.[0] === "ladies";
   const people = online
     .map((t) => {
-      const r = match(t.name);
+      const r = match(t.name) ?? match(t.full);
       return { ...t, role: r?.role as string | undefined, billing: r?.staff_name as string | undefined,
         done: r ? doneOf(r.staff_name, (k) => k.skill_group === group) : 0,
         catDone: r ? doneOf(r.staff_name, (k) => k.category === category) : 0 };
