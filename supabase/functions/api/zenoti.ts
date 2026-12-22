@@ -150,6 +150,15 @@ const CENTER_ORDER = [
   "b91d5d8c-8353-4c83-b024-dc26a7e26249", // Karunagappally
   "4733307c-c100-4923-8034-4b4cacef1249", // Trivandrum
 ];
+// Addresses, phones and map links as on our Google listings (Zenoti's own address fields are incomplete).
+const CENTER_INFO: Record<string, { address: string; phone?: string; map: string }> = {
+  "2aafbfba-1e55-42bd-8c9b-4407b2b2595c": { address: "4th Floor, RP Mall, Near KSRTC Bus Stand, Kollam", phone: "+91 79029 06906", map: "https://maps.google.com/maps?cid=13380967138692215987" },
+  "d7373576-5519-4cb4-a344-8616e6dcbae2": { address: "Near KFC, Polayathodu, Kollam", phone: "+91 97440 12345", map: "https://maps.google.com/maps?cid=13618422525367905929" },
+  "b91d5d8c-8353-4c83-b024-dc26a7e26249": { address: "2nd Floor, KC Center, Opp. Boys Higher Secondary School, Near KSRTC Bus Stand, Karunagappally, Kollam", phone: "+91 70346 24625", map: "https://maps.google.com/maps?cid=2184301017717122366" },
+  "4733307c-c100-4923-8034-4b4cacef1249": { address: "Ground Floor, KEK Towers, Opp. Trivandrum Club, C.V. Raman Pillai Road, Vazhuthacaud, Thiruvananthapuram", phone: "+91 92072 09207", map: "https://maps.google.com/maps?cid=7370745469295828213" },
+  "2e221306-7850-4b36-8f13-575b31440568": { address: "Kottuvankonam, Paravur, Kollam", phone: "+91 96332 10449", map: "https://maps.google.com/maps?cid=13921986578401643686" },
+  "544211c4-9bf4-45d7-92ab-7524740bcd9f": { address: "Vijaya Tower, Adikkadu Jn, Chavara–Sasthamcotta Road, Kollam", phone: "+91 94477 19988", map: "https://maps.google.com/maps?cid=17245987303104497223" },
+};
 const centerRank = (id: string) => { const i = CENTER_ORDER.indexOf(id); return i < 0 ? 99 : i; };
 async function centers() {
   return cached("centers", 10 * 60_000, async () => {
@@ -167,8 +176,9 @@ async function centers() {
           id: c.id,
           name: centerName(c, city),
           city: city ? prettyName(city) : null,
-          address: prettyName([a.address_1, a.address_2].filter(Boolean).join(", ")) || null,
-          phone: pick(c.contact_info?.phone_1?.number, c.contact_info?.phone?.number, c.phone) ?? null,
+          address: CENTER_INFO[c.id]?.address ?? (prettyName([a.address_1, a.address_2].filter(Boolean).join(", ")) || null),
+          phone: CENTER_INFO[c.id]?.phone ?? pick(c.contact_info?.phone_1?.number, c.contact_info?.phone?.number, c.phone) ?? null,
+          map_url: CENTER_INFO[c.id]?.map ?? null,
           country_id: pick(a.country_id, c.country?.id, c.country_id) ?? null,
         };
       })
