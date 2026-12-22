@@ -287,10 +287,14 @@ async function qualifiedStylists(centerId: string, svc: any) {
   };
   return online
     .map((t) => { const r = match(t.name); return { ...t, role: r?.role as string | undefined, done: Number(r?.cats?.[svc.category] ?? 0), total: Number(r?.total ?? 0) }; })
-    // a real part of their work: at least 5 of this kind of service and 3% of everything they did
-    .filter((t) => t.role && t.done >= 5 && t.done >= 0.03 * t.total)
-    // hair services: only the matching stylists (gents/ladies) and unisex
-    .filter((t) => { const tiers = serviceTiers(svc); return !tiers || tiers.includes(t.role!); });
+    .filter((t) => {
+      if (!t.role) return false;
+      // hair services: decided by role (gents / ladies stylists and unisex)
+      const tiers = serviceTiers(svc);
+      if (tiers) return tiers.includes(t.role);
+      // other services: a real part of their work — at least 5 of this kind and 3% of everything they did
+      return t.done >= 5 && t.done >= 0.03 * t.total;
+    });
 }
 async function allocationTiers(centerId: string, svc: any, date: string) {
   const q = await qualifiedStylists(centerId, svc);
