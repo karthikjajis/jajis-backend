@@ -269,8 +269,8 @@ const normName = (x: string) => String(x ?? "").toLowerCase().replace(/[^a-z ]+/
 //  1. Gents hair stylists never get women's hair services, ladies stylists never get men's hair services.
 //  2. The stylist must have actually done THIS service (its skill group) at least MIN_DONE times in 6 months.
 //     Only if nobody at the branch qualifies (a new or rare service) do we fall back to people who did
-//     at least MIN_DONE services of the same category.
-const MIN_DONE = 5;
+//     at least CAT_MIN_DONE services of the same category.
+const MIN_DONE = 5, CAT_MIN_DONE = 20;
 async function skillRows(): Promise<any[]> {
   return cached("skills", 10 * 60_000, async () =>
     [...await sql`select staff_name, center_id, skill_group, category, done from api_stylist_skill`]);
@@ -278,7 +278,9 @@ async function skillRows(): Promise<any[]> {
 async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   const [online, roles, skills, menu] = await Promise.all([
     stylists(centerId, svc.id),
-    sql`select staff_name, role, cats, total from api_stylist_role where center_id = ${centerId} and active`,
+    // every branch: staff move between branches, and being on today's Zenoti list is what makes them current
+    sql`select staff_name, role, cats, total from api_stylist_role
+        order by (center_id = ${centerId}) desc, role_locked desc, last_billed desc nulls last`,
     skillRows(), menuRows(),
   ]);
   const m = menu.find((r) => r.zenoti_service_id === svc.id);
@@ -289,7 +291,9 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   for (const r of roles as any[]) {
     const n = normName(r.staff_name);
     for (const k of new Set([n, ...n.split(" ").filter((w) => w.length >= 3)])) {
-      if (index.has(k) && index.get(k) !== r) clash.add(k); else index.set(k, r);
+      const had = index.get(k);
+      if (!had) index.set(k, r);
+      else if (normName(had.staff_name) !== n) clash.add(k); // two different people share this word
     }
   }
   const match = (name: string) => {
@@ -316,7 +320,7 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   if (dbg) Object.assign(dbg, { group, category, tiers, online: online.map((t) => t.name), people: people.map((t) => [t.name, t.role, t.done, t.catDone]) });
   const exact = people.filter((t) => t.done >= MIN_DONE);
   if (exact.length) return exact;
-  return people.filter((t) => t.catDone >= MIN_DONE).map((t) => ({ ...t, done: t.catDone }));
+  return people.filter((t) => t.catDone >= CAT_MIN_DONE).map((t) => ({ ...t, done: t.catDone }));
 }
 async function allocationTiers(centerId: string, svc: any, date: string) {
   const q = await qualifiedStylists(centerId, svc);
