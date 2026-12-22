@@ -287,10 +287,11 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   const group = m?.skill_group ?? m?.name ?? svc.name;
   const category = m?.category ?? svc.category;
   // match Zenoti display names ("Ashik") to billing names ("MUHAMMAD ASHIK") by full name or any distinctive word
-  const index = new Map<string, any>(), clash = new Set<string>();
+  const full = new Map<string, any>(), index = new Map<string, any>(), clash = new Set<string>();
   for (const r of roles as any[]) {
     const n = normName(r.staff_name);
-    for (const k of new Set([n, ...n.split(" ").filter((w) => w.length >= 3)])) {
+    if (!full.has(n)) full.set(n, r); // this branch's row first
+    for (const k of n.split(" ").filter((w) => w.length >= 3)) {
       const had = index.get(k);
       if (!had) index.set(k, r);
       else if (normName(had.staff_name) !== n) clash.add(k); // two different people share this word
@@ -298,7 +299,8 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   }
   const match = (name: string) => {
     const n = normName(name);
-    if (index.has(n) && !clash.has(n)) return index.get(n);
+    if (!n) return null;
+    if (full.has(n)) return full.get(n);
     for (const w of n.split(" ")) if (w.length >= 3 && index.has(w) && !clash.has(w)) return index.get(w);
     return null;
   };
@@ -311,7 +313,7 @@ async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   const forMen = tiers?.[0] === "gents", forWomen = tiers?.[0] === "ladies";
   const people = online
     .map((t) => {
-      const r = match(t.name) ?? match(t.full);
+      const r = full.get(normName(t.full)) ?? full.get(normName(t.name)) ?? match(t.name) ?? match(t.full);
       return { ...t, role: r?.role as string | undefined, billing: r?.staff_name as string | undefined,
         done: r ? doneOf(r.staff_name, (k) => k.skill_group === group) : 0,
         catDone: r ? doneOf(r.staff_name, (k) => k.category === category) : 0 };
