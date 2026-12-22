@@ -274,7 +274,7 @@ async function skillRows(): Promise<any[]> {
   return cached("skills", 10 * 60_000, async () =>
     [...await sql`select staff_name, center_id, skill_group, category, done from api_stylist_skill`]);
 }
-async function qualifiedStylists(centerId: string, svc: any) {
+async function qualifiedStylists(centerId: string, svc: any, dbg?: any) {
   const [online, roles, skills, menu] = await Promise.all([
     stylists(centerId, svc.id),
     sql`select staff_name, role, cats, total from api_stylist_role where center_id = ${centerId} and active`,
@@ -312,6 +312,7 @@ async function qualifiedStylists(centerId: string, svc: any) {
         catDone: r ? doneOf(r.staff_name, (k) => k.category === category) : 0 };
     })
     .filter((t) => t.role && !(forMen && t.role === "ladies") && !(forWomen && t.role === "gents"));
+  if (dbg) Object.assign(dbg, { group, category, tiers, online: online.map((t) => t.name), people: people.map((t) => [t.name, t.role, t.done, t.catDone]) });
   const exact = people.filter((t) => t.done >= MIN_DONE);
   if (exact.length) return exact;
   return people.filter((t) => t.catDone >= MIN_DONE).map((t) => ({ ...t, done: t.catDone }));
@@ -521,12 +522,13 @@ export function zenotiRoutes(route: RouteFn) {
     catch (e) { friendly(e, "Could not load the services."); }
   } }, { noAuth: true });
 
-  route("/booking/centers/:id/services/:sid/stylists", { GET: async ({ params }) => {
+  route("/booking/centers/:id/services/:sid/stylists", { GET: async ({ params, req }) => {
     if (!ID_RE.test(params.id) || !ID_RE.test(params.sid)) throw notFound();
     try {
       const svc = (await services(params.id)).find((s) => s.id === params.sid);
       if (!svc) throw notFound("Service not found.");
-      return json({ stylists: (await qualifiedStylists(params.id, svc)).map(({ id, name, gender }) => ({ id, name, gender })) });
+      const dbg = new URL(req.url).searchParams.get("why") === "jajis-check" ? {} : undefined;
+      return json({ stylists: (await qualifiedStylists(params.id, svc, dbg)).map(({ id, name, gender }) => ({ id, name, gender })), ...(dbg ? { why: dbg } : {}) });
     } catch (e) {
       if (e instanceof HttpError) throw e;
       console.error("stylists", String(e));
