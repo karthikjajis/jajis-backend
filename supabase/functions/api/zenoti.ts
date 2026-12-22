@@ -168,7 +168,8 @@ async function centers() {
   });
 }
 
-async function services(centerId: string) {
+// Raw Zenoti catalogue of one center (cached 10 min per warm instance).
+async function rawServices(centerId: string): Promise<any[]> {
   return cached(`services:${centerId}`, 10 * 60_000, async () => {
     const out: any[] = [];
     for (let page = 1; page <= 10; page++) {
@@ -178,22 +179,46 @@ async function services(centerId: string) {
       const total = d?.page_info?.total ?? 0;
       if (!list.length || out.length >= total) break;
     }
-    return out
-      .filter((s) => s.allow_direct_booking !== false && s.catalog_info?.show_in_catalog !== false && s.is_addon !== true && s.is_active !== false)
-      .map((s) => {
-        const name = prettyName(s.name);
-        const cat = pick(s.category_name, s.category?.name, s.additional_info?.category?.name, s.additional_info?.sub_category?.name);
-        return {
-          id: s.id,
-          name,
-          description: s.description || null,
-          category: cat ? prettyName(cat) : guessCategory(name),
-          duration: Number(pick(s.duration, s.time_info?.duration) ?? 0) || null,
-          price: Number(pick(s.price_info?.final_price, s.price_info?.sale_price, s.price_info?.price, s.price) ?? 0) || null,
-        };
-      })
-      .sort((a, b) => catOrder(a.category) - catOrder(b.category) || a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+    return out.filter((s) => s.allow_direct_booking !== false && s.catalog_info?.show_in_catalog !== false && s.is_addon !== true && s.is_active !== false);
   });
+}
+const zPrice = (s: any) => Number(pick(s.price_info?.final_price, s.price_info?.sale_price, s.price_info?.price, s.price) ?? 0) || null;
+const zDuration = (s: any) => Number(pick(s.duration, s.time_info?.duration) ?? 0) || null;
+
+// ---------------------------------------------------------------- website service menu (Admin → Salon services)
+// api_salon_service holds our own name, category, description and duration for each Zenoti service, and an on/off
+// switch for the website. Only services switched on are offered online. Prices always come live from Zenoti.
+// If the table is empty, the website falls back to showing every bookable Zenoti service (old behaviour).
+export const MENU_CATEGORIES = ["Women's Hair", "Men's Hair", "Kids' Hair", "Men's Grooming", "Hair Colour", "Hair Treatments & Spa",
+  "Smoothening & Keratin", "Styling & Blow-Dry", "Facials", "Clean-ups & De-Tan", "Threading", "Waxing", "Hands & Feet", "Nails",
+  "Massage", "Body Care", "Piercing & Tattoo", "Makeup", "Other services"];
+const menuOrder = (c: string) => { const i = MENU_CATEGORIES.indexOf(c); return i < 0 ? 99 : i; };
+async function menuRows(): Promise<any[]> {
+  return cached("menu", 30_000, async () => [...await sql`select * from api_salon_service`]);
+}
+
+async function services(centerId: string) {
+  const raw = await rawServices(centerId);
+  const rows = await menuRows();
+  if (!rows.length) {
+    return raw.map((s) => {
+      const name = prettyName(s.name);
+      const cat = pick(s.category_name, s.category?.name, s.additional_info?.category?.name, s.additional_info?.sub_category?.name);
+      return { id: s.id, name, description: s.description || null, category: cat ? prettyName(cat) : guessCategory(name),
+        duration: zDuration(s), price: zPrice(s), price_from: false };
+    }).sort((a, b) => catOrder(a.category) - catOrder(b.category) || a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  }
+  const byId = new Map(rows.filter((r) => r.zenoti_service_id).map((r) => [r.zenoti_service_id, r]));
+  const out: any[] = [];
+  for (const s of raw) {
+    const m = byId.get(s.id);
+    if (!m || !m.show_online) continue;
+    out.push({ id: s.id, name: m.name, description: m.description || s.description || null, category: m.category,
+      for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price: zPrice(s), price_from: !!m.price_from, _sort: m.sort ?? 0 });
+  }
+  return out
+    .sort((a, b) => menuOrder(a.category) - menuOrder(b.category) || a._sort - b._sort || a.name.localeCompare(b.name))
+    .map(({ _sort, ...s }) => s);
 }
 
 // ---------------------------------------------------------------- guests
@@ -480,6 +505,82 @@ export function zenotiRoutes(route: RouteFn) {
     if (!user?.is_staff) throw new HttpError(user ? 403 : 401, { detail: "Admins only." });
     const rows = await sql`select * from api_zenoti_booking order by created_at desc limit 200`;
     return json({ configured: zenotiConfigured(), bookings: rows.map((r) => ({ ...confirmedJson(r), status: r.status, error: r.error, created_at: iso(r.created_at) })) });
+  } });
+
+  // admin: website service menu. Listing also adds any Zenoti service that is not in the list yet (switched off).
+  const staffOnly = (user: User | null) => { if (!user?.is_staff) throw new HttpError(user ? 403 : 401, { detail: "Admins only." }); };
+  route("/admin/salon-services", { GET: async ({ user }) => {
+    staffOnly(user);
+    const prices = new Map<string, { price: number | null; centers: string[] }>();
+    let zenotiError: string | null = null;
+    try {
+      const names = new Map<string, string>();
+      for (const c of await centers()) {
+        for (const s of await rawServices(c.id)) {
+          const p = prices.get(s.id) ?? { price: zPrice(s), centers: [] };
+          p.centers.push(c.name.replace(/^Jaji's /, "").replace(/, .*$/, ""));
+          prices.set(s.id, p);
+          names.set(s.id, s.name);
+        }
+      }
+      const known = new Set((await sql`select zenoti_service_id from api_salon_service where zenoti_service_id is not null`).map((r) => r.zenoti_service_id));
+      for (const [sid, zname] of names) {
+        if (known.has(sid)) continue;
+        await sql`insert into api_salon_service (zenoti_name, zenoti_service_id, name, category, show_online, sort, note)
+          values (${zname}, ${sid}, ${prettyName(zname)}, 'Other services', false, 999999, 'New in Zenoti')
+          on conflict do nothing`;
+      }
+    } catch (e) { zenotiError = e instanceof ZenotiError || e instanceof HttpError ? "Zenoti is not responding, so prices and branches are not shown." : String(e); }
+    cache.delete("menu");
+    const rows = await sql`select * from api_salon_service order by sort, name`;
+    return json({
+      categories: MENU_CATEGORIES, zenoti_error: zenotiError,
+      services: rows.map((r) => ({
+        id: r.id, zenoti_name: r.zenoti_name, name: r.name, category: r.category, for_whom: r.for_whom, description: r.description,
+        duration_min: r.duration_min, show_online: r.show_online, price_from: r.price_from, units_12m: r.units_12m, note: r.note,
+        price: prices.get(r.zenoti_service_id)?.price ?? null, centers: prices.get(r.zenoti_service_id)?.centers ?? [],
+        in_zenoti: zenotiError ? null : prices.has(r.zenoti_service_id), updated_at: iso(r.updated_at), updated_by: r.updated_by,
+      })),
+    });
+  } });
+
+  route("/admin/salon-services/:id", { PATCH: async ({ user, params, body }) => {
+    staffOnly(user);
+    const id = Number(params.id);
+    if (!Number.isInteger(id) || id <= 0) throw notFound();
+    const d = await body();
+    const [cur] = await sql`select * from api_salon_service where id = ${id}`;
+    if (!cur) throw notFound("Service not found.");
+    const txt = (v: unknown, max: number) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+    const next = {
+      show_online: "show_online" in d ? Boolean(d.show_online) : cur.show_online,
+      price_from: "price_from" in d ? Boolean(d.price_from) : cur.price_from,
+      name: "name" in d ? txt(d.name, 120) : cur.name,
+      category: "category" in d ? txt(d.category, 60) : cur.category,
+      for_whom: "for_whom" in d ? (txt(d.for_whom, 40) || null) : cur.for_whom,
+      description: "description" in d ? (txt(d.description, 600) || null) : cur.description,
+      duration_min: "duration_min" in d ? (d.duration_min === null || d.duration_min === "" ? null : Number(d.duration_min)) : cur.duration_min,
+    };
+    if (!next.name) throw bad({ name: "Please enter a name." });
+    if (!MENU_CATEGORIES.includes(next.category)) throw bad({ category: "Please choose a category from the list." });
+    if (next.duration_min !== null && (!Number.isInteger(next.duration_min) || next.duration_min < 5 || next.duration_min > 600)) throw bad({ duration_min: "Duration must be 5–600 minutes." });
+    const [row] = await sql`update api_salon_service set show_online = ${next.show_online}, price_from = ${next.price_from}, name = ${next.name},
+        category = ${next.category}, for_whom = ${next.for_whom}, description = ${next.description}, duration_min = ${next.duration_min},
+        updated_at = now(), updated_by = ${user!.username}
+      where id = ${id} returning id, show_online`;
+    cache.delete("menu");
+    return json(row);
+  } });
+
+  route("/admin/salon-services-bulk", { POST: async ({ user, body }) => {
+    staffOnly(user);
+    const d = await body();
+    const ids = (Array.isArray(d.ids) ? d.ids : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0).slice(0, 500);
+    if (!ids.length) throw bad({ detail: "No services chosen." });
+    const rows = await sql`update api_salon_service set show_online = ${Boolean(d.show_online)}, updated_at = now(), updated_by = ${user!.username}
+      where id = any(${ids}) returning id`;
+    cache.delete("menu");
+    return json({ updated: rows.length });
   } });
 }
 

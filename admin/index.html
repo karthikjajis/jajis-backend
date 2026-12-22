@@ -651,6 +651,83 @@ async function customersPage() {
   await load();
 }
 
+// ===================================================================== salon services (website online booking menu)
+async function salonServicesPage() {
+  view(`<h1>Salon services</h1><p class="sub">The services customers can book online on jajisinnovation.com. Switch a service on or off, or click its name to
+    change the name, category, description and time shown on the website. Prices come live from Zenoti. Changes show on the website within a minute.</p>
+    <div class="bar"><input class="search" id="q" placeholder="Search services…"><select id="cat" style="max-width:220px"><option value="">All categories</option></select>
+    <div class="tabs" id="show"><button data-v="all" class="on">All</button><button data-v="on">On website</button><button data-v="off">Off</button></div>
+    <span class="grow"></span><span class="mute" id="cnt"></span></div>
+    <div class="card tbl" id="list"><div class="empty">Loading services from Zenoti…</div></div>`);
+  let data, show = "all";
+  const fill = () => {
+    const q = $("#q").value.trim().toLowerCase(), cat = $("#cat").value;
+    const rows = data.services.filter((s) => (!cat || s.category === cat) && (show === "all" || (show === "on") === s.show_online)
+      && (!q || (s.name + " " + s.zenoti_name).toLowerCase().includes(q)));
+    $("#cnt").textContent = `${data.services.filter((s) => s.show_online).length} of ${data.services.length} on the website`;
+    const groups = data.categories.map((c) => [c, rows.filter((s) => s.category === c)]).filter(([, l]) => l.length);
+    $("#list").innerHTML = (data.zenoti_error ? `<div class="empty" style="padding:12px">${esc(data.zenoti_error)}</div>` : "") + (groups.length ? `<table>
+      <tr><th style="width:70px">Website</th><th>Service (as shown online)</th><th>For</th><th class="right">Time</th><th class="right">Price</th><th class="right">Sold (12 mo)</th><th>Name in Zenoti</th></tr>
+      ${groups.map(([c, l]) => `<tr><td colspan="7" style="background:#fafaf8"><b>${esc(c)}</b> <span class="mute">· ${l.filter((s) => s.show_online).length} of ${l.length} on</span>
+        <span style="float:right"><button class="btn ghost sm" data-all="${esc(c)}" data-on="1">All on</button> <button class="btn ghost sm" data-all="${esc(c)}" data-on="0">All off</button></span></td></tr>
+        ${l.map((s) => `<tr><td><label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-t="${s.id}" ${s.show_online ? "checked" : ""} style="width:18px;height:18px"> ${s.show_online ? badge("on", "b-green") : badge("off", "b-gray")}</label></td>
+          <td><a href="#" data-e="${s.id}" style="color:var(--ink);font-weight:600">${esc(s.name)}</a>${s.description ? `<div class="mute" style="font-size:12px;max-width:440px">${esc(s.description)}</div>` : ""}
+            ${s.note ? `<div>${badge(s.note, /Merge|Retire|Hidden/.test(s.note) ? "b-amber" : "b-blue")}</div>` : ""}${s.in_zenoti === false ? `<div>${badge("not bookable in Zenoti", "b-red")}</div>` : ""}</td>
+          <td class="mute">${esc(s.for_whom || "")}</td><td class="right">${s.duration_min ? s.duration_min + " min" : "—"}</td>
+          <td class="right">${s.price == null ? "—" : (s.price_from ? '<span class="mute">from </span>' : "") + inr(s.price)}</td>
+          <td class="right mute">${s.units_12m ?? "—"}</td><td class="mute" style="font-size:12px">${esc(s.zenoti_name)}</td></tr>`).join("")}`).join("")}</table>`
+      : '<div class="empty">No services match.</div>');
+    $("#list").querySelectorAll("[data-t]").forEach((b) => b.onchange = async () => {
+      const s = data.services.find((x) => x.id === Number(b.dataset.t)); b.disabled = true;
+      try { await api("/admin/salon-services/" + s.id, { method: "PATCH", body: { show_online: b.checked } }); s.show_online = b.checked;
+        toast(`${s.name} is now ${b.checked ? "ON" : "OFF"} on the website`); } catch (e) { b.checked = !b.checked; toast(e.message, true); }
+      fill();
+    });
+    $("#list").querySelectorAll("[data-all]").forEach((b) => b.onclick = async () => {
+      const on = b.dataset.on === "1", list = rows.filter((s) => s.category === b.dataset.all);
+      if (!confirmInline(b, `${on ? "Switch on" : "Switch off"} all ${list.length}?`)) return;
+      try { await api("/admin/salon-services-bulk", { method: "POST", body: { ids: list.map((s) => s.id), show_online: on } });
+        list.forEach((s) => s.show_online = on); toast(`${list.length} services switched ${on ? "on" : "off"}`); } catch (e) { toast(e.message, true); }
+      fill();
+    });
+    $("#list").querySelectorAll("[data-e]").forEach((a) => a.onclick = (e) => { e.preventDefault(); edit(data.services.find((x) => x.id === Number(a.dataset.e))); });
+  };
+  // two-click confirm on the same button (browser confirm() dialogs are avoided)
+  function confirmInline(b, msg) {
+    if (b.dataset.armed) return true;
+    const old = b.textContent; b.dataset.armed = "1"; b.textContent = msg + " Click again";
+    setTimeout(() => { delete b.dataset.armed; b.textContent = old; }, 3500);
+    return false;
+  }
+  const edit = (s) => {
+    const dw = drawer(`<button class="x" id="dx">×</button><h2>${esc(s.name)}</h2><p class="mute" style="margin:0">Zenoti: ${esc(s.zenoti_name)}${s.centers?.length ? " · " + esc(s.centers.join(", ")) : ""}</p>
+      <form id="ef"><div class="grid2" style="margin-top:16px">
+        <div class="f full"><label>Name shown on the website</label><input id="en" maxlength="120" value="${esc(s.name)}"></div>
+        <div class="f"><label>Category</label><select id="ec">${data.categories.map((c) => `<option ${c === s.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
+        <div class="f"><label>For</label><select id="ew">${["", "Women", "Men", "Kids", "Women & Men", "Women & Kids"].map((w) => `<option value="${esc(w)}" ${w === (s.for_whom || "") ? "selected" : ""}>${esc(w || "—")}</option>`).join("")}</select></div>
+        <div class="f full"><label>Description</label><textarea id="ed" maxlength="600">${esc(s.description || "")}</textarea></div>
+        <div class="f"><label>Time (minutes)</label><input id="et" type="number" min="5" max="600" value="${s.duration_min ?? ""}"></div>
+        <div class="f"><label>Price (from Zenoti)</label><input value="${s.price == null ? "—" : inr(s.price)}" disabled></div>
+        <div class="f full"><label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="ef2" ${s.price_from ? "checked" : ""} style="width:auto"> Show the price as “from” (depends on hair length / area)</label></div>
+        <div class="f full"><label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="eo" ${s.show_online ? "checked" : ""} style="width:auto"> Show on the website for online booking</label></div>
+      </div><div class="actions"><button type="button" class="btn ghost" id="dc">Cancel</button><button class="btn">Save</button></div></form>`);
+    $("#dx", dw).onclick = $("#dc", dw).onclick = closeDrawer;
+    $("#ef", dw).onsubmit = async (e) => {
+      e.preventDefault(); const b = e.submitter; b.disabled = true;
+      const body = { name: $("#en", dw).value, category: $("#ec", dw).value, for_whom: $("#ew", dw).value, description: $("#ed", dw).value,
+        duration_min: $("#et", dw).value === "" ? null : Number($("#et", dw).value), price_from: $("#ef2", dw).checked, show_online: $("#eo", dw).checked };
+      try { await api("/admin/salon-services/" + s.id, { method: "PATCH", body }); Object.assign(s, body); closeDrawer(); toast("Saved"); fill(); }
+      catch (err) { toast(err.fields ? Object.values(err.fields).join(" ") : err.message, true); b.disabled = false; }
+    };
+  };
+  data = await api("/admin/salon-services");
+  $("#cat").innerHTML += data.categories.map((c) => `<option>${esc(c)}</option>`).join("");
+  let t; $("#q").oninput = () => { clearTimeout(t); t = setTimeout(fill, 200); };
+  $("#cat").onchange = fill;
+  $("#show").querySelectorAll("button").forEach((b) => b.onclick = () => { show = b.dataset.v; $("#show").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); fill(); });
+  fill();
+}
+
 // ===================================================================== shell + routing
 // ===================================================================== order-desk staff logins
 async function staffLoginsPage() {
@@ -697,7 +774,7 @@ const PAGES = [
     ["payments", "Payments", paymentsPage], ["shipping", "Shipping charges", () => resourcePage("shipping")], ["customers", "Customers", customersPage]]],
   ["Leads", [["eventhall", "Event hall bookings", () => resourcePage("eventhall")], ["franchise", "Franchise enquiries", franchisePage]]],
   ["Careers", [["jobs", "Jobs", () => resourcePage("jobs")], ["applications", "Job applications", applicationsPage]]],
-  ["Website", [["banners", "Home banner", () => resourcePage("banners")], ["salons", "Salons", () => resourcePage("salons")],
+  ["Website", [["salon-services", "Salon services (online booking)", salonServicesPage], ["banners", "Home banner", () => resourcePage("banners")], ["salons", "Salons", () => resourcePage("salons")],
     ["courses", "Academy courses", () => resourcePage("courses")], ["food", "Food court menu", () => resourcePage("food")], ["cosmetics", "Cosmetics", () => resourcePage("cosmetics")]]],
 ];
 function view(html) { $("#page").innerHTML = html; }
