@@ -394,7 +394,7 @@ function indiaCountryId(center: any): number {
   return c || 95;
 }
 
-async function findOrCreateGuest(center: any, p: { first_name: string; last_name: string; phone: string; email: string }) {
+async function findOrCreateGuest(center: any, p: { first_name: string; last_name: string; phone: string; email: string; gender?: number }) {
   const local = p.phone.slice(-10);
   // 1) search by phone, then by email
   for (const q of [`phone=${encodeURIComponent(local)}`, p.email ? `email=${encodeURIComponent(p.email)}` : ""]) {
@@ -418,6 +418,7 @@ async function findOrCreateGuest(center: any, p: { first_name: string; last_name
       last_name: p.last_name || ".",
       email: p.email || null,
       mobile_phone: { country_code: indiaCountryId(center), number: local },
+      gender: p.gender ?? 0, // Zenoti requires it for new guests: 1 = male, 0 = female
     },
   });
   const id = d?.id ?? d?.guest?.id;
@@ -650,7 +651,11 @@ export function zenotiRoutes(route: RouteFn) {
       if (!center) throw bad({ detail: "Salon not found." });
       const svc = (await services(center.id)).find((s) => s.id === serviceId);
       if (!svc) throw bad({ detail: "That service is not available at this salon." });
-      const guestId = await findOrCreateGuest(center, { first_name: first, last_name: last, phone: normalisePhone(phoneDigits) ?? `91${phoneDigits}`, email });
+      // guest gender (needed by Zenoti for new guests): what the customer chose, else guessed from the service
+      const gg = String(d.guest_gender ?? "").toLowerCase();
+      const svcMale = /men|gents|beard|shave|boys/i.test(`${svc.category} ${svc.name} ${svc.for_whom ?? ""}`) && !/women|ladies|girls/i.test(`${svc.category} ${svc.name}`);
+      const guestGender = gg === "male" ? 1 : gg === "female" ? 0 : svcMale ? 1 : 0;
+      const guestId = await findOrCreateGuest(center, { first_name: first, last_name: last, phone: normalisePhone(phoneDigits) ?? `91${phoneDigits}`, email, gender: guestGender });
       let stylist: { id: string; name: string } | undefined;
       if (therapistId) {
         stylist = (await stylists(center.id, svc.id)).find((t) => t.id === therapistId);
