@@ -269,7 +269,7 @@ const normName = (x: string) => String(x ?? "").toLowerCase().replace(/[^a-z ]+/
 async function qualifiedStylists(centerId: string, svc: any) {
   const [online, roles] = await Promise.all([
     stylists(centerId, svc.id),
-    sql`select staff_name, role, cats from api_stylist_role where center_id = ${centerId} and active`,
+    sql`select staff_name, role, cats, total from api_stylist_role where center_id = ${centerId} and active`,
   ]);
   // match Zenoti display names ("Ashik") to billing names ("MUHAMMAD ASHIK") by full name or any distinctive word
   const index = new Map<string, any>(), clash = new Set<string>();
@@ -286,8 +286,11 @@ async function qualifiedStylists(centerId: string, svc: any) {
     return null;
   };
   return online
-    .map((t) => { const r = match(t.name); return { ...t, role: r?.role as string | undefined, done: Number(r?.cats?.[svc.category] ?? 0) }; })
-    .filter((t) => t.role && t.done >= 3);
+    .map((t) => { const r = match(t.name); return { ...t, role: r?.role as string | undefined, done: Number(r?.cats?.[svc.category] ?? 0), total: Number(r?.total ?? 0) }; })
+    // a real part of their work: at least 5 of this kind of service and 3% of everything they did
+    .filter((t) => t.role && t.done >= 5 && t.done >= 0.03 * t.total)
+    // hair services: only the matching stylists (gents/ladies) and unisex
+    .filter((t) => { const tiers = serviceTiers(svc); return !tiers || tiers.includes(t.role!); });
 }
 async function allocationTiers(centerId: string, svc: any, date: string) {
   const q = await qualifiedStylists(centerId, svc);
