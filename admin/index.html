@@ -728,6 +728,33 @@ async function salonServicesPage() {
   fill();
 }
 
+// ===================================================================== stylists (who gets "Any stylist" bookings)
+async function stylistsPage() {
+  view(`<h1>Stylists (online booking)</h1><p class="sub">Roles are worked out every night from the last 6 months of billing. When a customer books
+    “Any stylist”, gents hair services go to a free <b>gents</b> stylist first and only then to a free <b>unisex</b> stylist; ladies hair services go to
+    <b>ladies</b> stylists first, then unisex. A stylist must be switched on for online booking in Zenoti (“Online”) to get website bookings.
+    Changing a role here keeps it fixed.</p><div id="list"><div class="empty">Checking Zenoti…</div></div>`);
+  const data = await api("/admin/stylists");
+  const ROLES = ["gents", "unisex", "ladies", "beauty", "skin"];
+  const RC = { gents: "b-blue", unisex: "b-gold", ladies: "b-red", beauty: "b-gray", skin: "b-green" };
+  $("#list").innerHTML = (data.zenoti_error ? `<p class="mute">${esc(data.zenoti_error)}</p>` : "") + data.centers.map((c) => {
+    const list = data.stylists.filter((s) => s.center_id === c.id);
+    if (!list.length) return "";
+    const act = list.filter((s) => s.active), hair = act.filter((s) => ["gents", "unisex", "ladies"].includes(s.role));
+    return `<div class="card" style="margin-bottom:16px"><h3>${esc(c.name)} <span class="mute" style="font-weight:400">· ${hair.filter((s) => s.online).length} of ${hair.length} hair stylists bookable online</span></h3>
+      <table><tr><th>Stylist (billing name)</th><th>Role</th><th>Online in Zenoti</th><th class="right">Gents hair</th><th class="right">Ladies hair</th><th class="right">All services (6 mo)</th><th>Last billed</th></tr>
+      ${list.map((s) => `<tr style="${s.active ? "" : "opacity:.45"}"><td><b>${esc(s.staff_name)}</b>${s.active ? "" : ` ${badge("not working here now", "b-gray")}`}</td>
+        <td><select data-c="${esc(s.center_id)}" data-n="${esc(s.staff_name)}" style="width:auto">${ROLES.map((r) => `<option ${r === s.role ? "selected" : ""}>${r}</option>`).join("")}</select>
+          ${badge(s.role, RC[s.role])}${s.role_locked ? ` <span class="mute" title="set by admin">🔒</span>` : ""}</td>
+        <td>${s.online === null ? "—" : s.online ? badge("online", "b-green") : badge("not online", "b-amber")}</td>
+        <td class="right">${s.gents_hair}</td><td class="right">${s.ladies_hair}</td><td class="right">${s.total}</td><td class="mute">${d(s.last_billed)}</td></tr>`).join("")}</table></div>`;
+  }).join("");
+  $("#list").querySelectorAll("select[data-c]").forEach((sel) => sel.onchange = async () => {
+    try { await api("/admin/stylists/role", { method: "POST", body: { center_id: sel.dataset.c, staff_name: sel.dataset.n, role: sel.value } }); toast("Role saved"); stylistsPage(); }
+    catch (e) { toast(e.message, true); }
+  });
+}
+
 // ===================================================================== shell + routing
 // ===================================================================== order-desk staff logins
 async function staffLoginsPage() {
@@ -774,7 +801,7 @@ const PAGES = [
     ["payments", "Payments", paymentsPage], ["shipping", "Shipping charges", () => resourcePage("shipping")], ["customers", "Customers", customersPage]]],
   ["Leads", [["eventhall", "Event hall bookings", () => resourcePage("eventhall")], ["franchise", "Franchise enquiries", franchisePage]]],
   ["Careers", [["jobs", "Jobs", () => resourcePage("jobs")], ["applications", "Job applications", applicationsPage]]],
-  ["Website", [["salon-services", "Salon services (online booking)", salonServicesPage], ["banners", "Home banner", () => resourcePage("banners")], ["salons", "Salons", () => resourcePage("salons")],
+  ["Website", [["salon-services", "Salon services (online booking)", salonServicesPage], ["stylists", "Stylists (online booking)", stylistsPage], ["banners", "Home banner", () => resourcePage("banners")], ["salons", "Salons", () => resourcePage("salons")],
     ["courses", "Academy courses", () => resourcePage("courses")], ["food", "Food court menu", () => resourcePage("food")], ["cosmetics", "Cosmetics", () => resourcePage("cosmetics")]]],
 ];
 function view(html) { $("#page").innerHTML = html; }

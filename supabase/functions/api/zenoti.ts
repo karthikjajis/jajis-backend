@@ -247,6 +247,64 @@ async function stylists(centerId: string, serviceId: string): Promise<{ id: stri
   });
 }
 
+// ---------------------------------------------------------------- automatic stylist choice ("Any stylist")
+// Customers can book up to BOOK_DAYS_AHEAD days ahead (today included).
+export const BOOK_DAYS_AHEAD = 7;
+// Roles come from api_stylist_role, refreshed every night from the last 6 months of billing.
+// Gents hair services: the branch's gents stylists first; only if none is free at that time, a unisex stylist.
+// Ladies hair services: ladies stylists first, then unisex. Other services: Zenoti picks any free stylist.
+const HAIR_CATS = new Set(["Men's Hair", "Men's Grooming", "Kids' Hair", "Women's Hair", "Styling & Blow-Dry", "Hair Colour", "Hair Treatments & Spa", "Smoothening & Keratin"]);
+function serviceTiers(svc: { name: string; category?: string; for_whom?: string | null }): string[] | null {
+  const cat = svc.category ?? "";
+  if (!HAIR_CATS.has(cat)) return null;
+  const men = cat === "Men's Hair" || cat === "Men's Grooming" || svc.for_whom === "Men" || (cat === "Kids' Hair" && /boy/i.test(svc.name));
+  const women = cat === "Women's Hair" || cat === "Styling & Blow-Dry" || svc.for_whom === "Women" || (cat === "Kids' Hair" && /girl/i.test(svc.name));
+  if (men && !women) return ["gents", "unisex"];
+  if (women && !men) return ["ladies", "unisex"];
+  return null;
+}
+const normName = (x: string) => String(x ?? "").toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim();
+/** Stylists for this service, in the order to try, grouped by tier. Empty when we can't tell (then Zenoti picks). */
+async function allocationTiers(centerId: string, svc: any, date: string) {
+  const tiers = serviceTiers(svc);
+  if (!tiers) return [];
+  const [online, roles] = await Promise.all([
+    stylists(centerId, svc.id),
+    sql`select staff_name, role from api_stylist_role where center_id = ${centerId} and active and role = any(${tiers})`,
+  ]);
+  const byName = new Map<string, string>(); // normalised billing name / first word -> role
+  for (const r of roles as any[]) {
+    const n = normName(r.staff_name);
+    byName.set(n, r.role);
+    if (!byName.has(n.split(" ")[0])) byName.set(n.split(" ")[0], r.role);
+  }
+  // rotate each tier by date so work is shared fairly between stylists of the same tier
+  const day = Number(date.replace(/-/g, "")) || 0;
+  return tiers.map((role) => {
+    const list = online.filter((t) => { const n = normName(t.name); return (byName.get(n) ?? byName.get(n.split(" ")[0])) === role; });
+    const k = list.length ? day % list.length : 0;
+    return [...list.slice(k), ...list.slice(0, k)];
+  }).filter((l) => l.length);
+}
+/** Open one Zenoti booking per candidate stylist and give each time to the first stylist (in tier order) who is free then. */
+async function autoSlots(row: { center_id: string; guest_id: string; service_id: string; date: string }, tiers: { id: string; name: string }[][]) {
+  const flat = tiers.flat().slice(0, 10);
+  const res = await Promise.allSettled(flat.map(async (t) => {
+    const b = await openBooking({ ...row, therapist_gender: 0, therapist_id: t.id });
+    return { t, b, s: await slotsFor(b) };
+  }));
+  const alloc: Record<string, { b: string; t: string; n: string }> = {};
+  let next: string | null = null;
+  for (const r of res) {
+    if (r.status !== "fulfilled") { console.error("auto slot", String((r as any).reason)); continue; }
+    const { t, b, s } = r.value;
+    for (const time of s.slots) if (!alloc[time]) alloc[time] = { b, t: t.id, n: t.name };
+    if (s.next_available_day && (!next || s.next_available_day < next)) next = s.next_available_day;
+  }
+  const ok = res.some((r) => r.status === "fulfilled");
+  return ok ? { alloc, slots: Object.keys(alloc).sort(), next_available_day: Object.keys(alloc).length ? row.date : next } : null;
+}
+
 // ---------------------------------------------------------------- guests
 // Zenoti stores phone country as its own country id. India's id is looked up once from the centers' country,
 // else from ZENOTI_INDIA_COUNTRY_ID, else Zenoti's usual id for India (95).
@@ -397,8 +455,8 @@ function checkDate(d: unknown) {
   if (!DATE_RE.test(s) || isNaN(Date.parse(s))) throw bad({ detail: "Please choose a valid date." });
   const today = new Date(Date.now() + 5.5 * 3600_000).toISOString().slice(0, 10);
   if (s < today) throw bad({ detail: "Please choose today or a later date." });
-  const max = new Date(Date.now() + 5.5 * 3600_000 + 90 * 86400_000).toISOString().slice(0, 10);
-  if (s > max) throw bad({ detail: "Bookings can be made up to 90 days ahead." });
+  const max = new Date(Date.now() + 5.5 * 3600_000 + (BOOK_DAYS_AHEAD - 1) * 86400_000).toISOString().slice(0, 10);
+  if (s > max) throw bad({ detail: `Online bookings are open for the next ${BOOK_DAYS_AHEAD} days. For later dates, please call the salon.` });
   return s;
 }
 
@@ -493,14 +551,18 @@ export function zenotiRoutes(route: RouteFn) {
         stylist = (await stylists(center.id, svc.id)).find((t) => t.id === therapistId);
         if (!stylist) throw bad({ detail: "That stylist is not available for this service. Please choose another or 'Any stylist'." });
       }
-      const bookingId = await openBooking({ center_id: center.id, guest_id: guestId, service_id: svc.id, date, therapist_gender: gender, therapist_id: stylist?.id ?? null });
-      const s = await slotsFor(bookingId);
+      let bookingId: string, s: { slots: string[]; next_available_day: string | null }, alloc: any = null;
+      const tiers = !stylist && !gender ? await allocationTiers(center.id, svc, date).catch(() => []) : [];
+      const auto = tiers.length ? await autoSlots({ center_id: center.id, guest_id: guestId, service_id: svc.id, date }, tiers) : null;
+      if (auto) { alloc = auto.alloc; s = auto; bookingId = Object.values(auto.alloc)[0]?.b ?? ""; }
+      else { bookingId = await openBooking({ center_id: center.id, guest_id: guestId, service_id: svc.id, date, therapist_gender: gender, therapist_id: stylist?.id ?? null }); s = await slotsFor(bookingId); }
       const [row] = await sql`insert into api_zenoti_booking
         (center_id, center_name, service_id, service_name, price, duration, guest_id, booking_id, first_name, last_name, phone, email, date, therapist_gender, therapist_id, therapist_name, status)
         values (${center.id}, ${center.name}, ${svc.id}, ${svc.name}, ${svc.price}, ${svc.duration}, ${guestId}, ${bookingId},
                 ${first}, ${last}, ${phoneDigits}, ${email || null}, ${date}, ${gender}, ${stylist?.id ?? null}, ${stylist?.name ?? null}, 'started')
         returning ref`;
-      return json({ ref: row.ref, date, ...s });
+      if (alloc) await sql`update api_zenoti_booking set alloc = ${sql.json({ auto: true, slots: alloc })} where ref = ${row.ref}`;
+      return json({ ref: row.ref, date, slots: s.slots, next_available_day: s.next_available_day });
     } catch (e) { friendly(e, "Could not check availability."); }
   } }, { noAuth: true });
 
@@ -509,9 +571,18 @@ export function zenotiRoutes(route: RouteFn) {
     if (r.status === "confirmed") throw bad({ detail: "This appointment is already booked." });
     const date = checkDate((await body()).date);
     try {
+      if (r.alloc?.auto) {
+        const svc = (await services(r.center_id)).find((x) => x.id === r.service_id) ?? { id: r.service_id, name: r.service_name };
+        const tiers = await allocationTiers(r.center_id, svc, date).catch(() => []);
+        const auto = tiers.length ? await autoSlots({ center_id: r.center_id, guest_id: r.guest_id, service_id: r.service_id, date }, tiers) : null;
+        if (auto) {
+          await sql`update api_zenoti_booking set alloc = ${sql.json({ auto: true, slots: auto.alloc })}, date = ${date}, updated_at = now() where ref = ${r.ref}`;
+          return json({ ref: r.ref, date, slots: auto.slots, next_available_day: auto.next_available_day });
+        }
+      }
       const bookingId = await openBooking({ center_id: r.center_id, guest_id: r.guest_id, service_id: r.service_id, date, therapist_gender: r.therapist_gender, therapist_id: r.therapist_id });
       const s = await slotsFor(bookingId);
-      await sql`update api_zenoti_booking set booking_id = ${bookingId}, date = ${date}, updated_at = now() where ref = ${r.ref}`;
+      await sql`update api_zenoti_booking set booking_id = ${bookingId}, date = ${date}, alloc = null, updated_at = now() where ref = ${r.ref}`;
       return json({ ref: r.ref, date, ...s });
     } catch (e) { friendly(e, "Could not check availability."); }
   } }, { noAuth: true });
@@ -526,6 +597,12 @@ export function zenotiRoutes(route: RouteFn) {
     const slot = String(d.slot_time ?? "").slice(0, 19);
     if (!SLOT_RE.test(slot) || !slot.startsWith(String(r.date).slice(0, 10))) throw bad({ detail: "Please choose a time." });
     const notes = String(d.notes ?? "").trim().slice(0, 500);
+    const pickd = r.alloc?.auto ? r.alloc.slots?.[slot] : null;
+    if (r.alloc?.auto && !pickd) throw bad({ detail: "Sorry, that time is no longer free. Please choose another time." });
+    if (pickd) {
+      await sql`update api_zenoti_booking set booking_id = ${pickd.b}, therapist_id = ${pickd.t}, therapist_name = ${pickd.n} where ref = ${r.ref}`;
+      r.booking_id = pickd.b; r.therapist_id = pickd.t; r.therapist_name = pickd.n;
+    }
     try {
       const res = await z("POST", `/v1/bookings/${r.booking_id}/slots/reserve`, { slot_time: slot });
       if (res?.is_reserved === false) throw bad({ detail: "Sorry, that time was just taken. Please choose another time." });
@@ -617,6 +694,44 @@ export function zenotiRoutes(route: RouteFn) {
       where id = ${id} returning id, show_online`;
     cache.delete("menu");
     return json(row);
+  } });
+
+  // admin: stylist roles used for "Any stylist" bookings, and whether each one can be booked online in Zenoti
+  route("/admin/stylists", { GET: async ({ user }) => {
+    staffOnly(user);
+    const cs = await centers().catch(() => [] as any[]);
+    const online = new Map<string, Set<string>>(); // center -> normalised names switched on in Zenoti
+    let zenotiError: string | null = null;
+    const probe = await sql`select zenoti_service_id from api_salon_service where show_online and zenoti_service_id is not null
+      and category in ('Men''s Hair','Women''s Hair','Threading','Facials','Hair Colour','Hands & Feet') order by units_12m desc nulls last limit 8`;
+    for (const c of cs) {
+      const set = new Set<string>();
+      for (const p of probe as any[]) {
+        try { for (const t of await stylists(c.id, p.zenoti_service_id)) { const n = normName(t.name); set.add(n); set.add(n.split(" ")[0]); } }
+        catch { zenotiError = "Some Zenoti checks failed, so 'online' may be incomplete."; }
+      }
+      online.set(c.id, set);
+    }
+    const rows = await sql`select * from api_stylist_role where center_id = any(${cs.map((c) => c.id)}) order by center_id, active desc, total desc`;
+    return json({
+      zenoti_error: zenotiError, days_ahead: BOOK_DAYS_AHEAD,
+      centers: cs.map((c) => ({ id: c.id, name: c.name })),
+      stylists: rows.map((r: any) => {
+        const n = normName(r.staff_name), set = online.get(r.center_id);
+        return { center_id: r.center_id, staff_name: r.staff_name, role: r.role, role_locked: r.role_locked, active: r.active,
+          gents_hair: r.gents_hair, ladies_hair: r.ladies_hair, total: r.total, last_billed: r.last_billed ? String(r.last_billed).slice(0, 10) : null,
+          online: set ? (set.has(n) || set.has(n.split(" ")[0])) : null };
+      }),
+    });
+  } });
+  route("/admin/stylists/role", { POST: async ({ user, body }) => {
+    staffOnly(user);
+    const d = await body();
+    if (!["gents", "ladies", "unisex", "beauty", "skin"].includes(d.role)) throw bad({ role: "Choose a role." });
+    const rows = await sql`update api_stylist_role set role = ${d.role}, role_locked = true, updated_at = now()
+      where center_id = ${String(d.center_id ?? "")} and staff_name = ${String(d.staff_name ?? "")} returning staff_name`;
+    if (!rows.length) throw notFound("Stylist not found.");
+    return json({ ok: true });
   } });
 
   route("/admin/salon-services-bulk", { POST: async ({ user, body }) => {
