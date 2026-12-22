@@ -233,7 +233,7 @@ async function services(centerId: string) {
     const m = byId.get(s.id);
     if (!m || !m.show_online) continue;
     out.push({ id: s.id, name: m.name, description: m.description || s.description || null, category: m.category,
-      for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price: zPrice(s), price_from: !!m.price_from, _sort: m.sort ?? 0 });
+      for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price: m.price_online != null ? Number(m.price_online) : zPrice(s), price_from: !!m.price_from, _sort: m.sort ?? 0 });
   }
   // Best-selling first: categories by total sales of their services, then services by their own sales.
   const sold = new Map<string, number>(), catSold = new Map<string, number>();
@@ -756,7 +756,7 @@ export function zenotiRoutes(route: RouteFn) {
       services: rows.map((r) => ({
         id: r.id, zenoti_name: r.zenoti_name, name: r.name, category: r.category, for_whom: r.for_whom, description: r.description,
         duration_min: r.duration_min, show_online: r.show_online, price_from: r.price_from, units_12m: r.units_12m, note: r.note,
-        price: prices.get(r.zenoti_service_id)?.price ?? null, centers: prices.get(r.zenoti_service_id)?.centers ?? [],
+        price: prices.get(r.zenoti_service_id)?.price ?? null, price_online: r.price_online == null ? null : Number(r.price_online), centers: prices.get(r.zenoti_service_id)?.centers ?? [],
         in_zenoti: zenotiError ? null : prices.has(r.zenoti_service_id), updated_at: iso(r.updated_at), updated_by: r.updated_by,
       })),
     });
@@ -777,13 +777,15 @@ export function zenotiRoutes(route: RouteFn) {
       category: "category" in d ? txt(d.category, 60) : cur.category,
       for_whom: "for_whom" in d ? (txt(d.for_whom, 40) || null) : cur.for_whom,
       description: "description" in d ? (txt(d.description, 600) || null) : cur.description,
+      price_online: "price_online" in d ? (d.price_online === null || d.price_online === "" ? null : Number(d.price_online)) : cur.price_online,
       duration_min: "duration_min" in d ? (d.duration_min === null || d.duration_min === "" ? null : Number(d.duration_min)) : cur.duration_min,
     };
     if (!next.name) throw bad({ name: "Please enter a name." });
+    if (next.price_online !== null && (!Number.isFinite(next.price_online) || next.price_online <= 0 || next.price_online > 500000)) throw bad({ price_online: "Please enter a valid price." });
     if (!MENU_CATEGORIES.includes(next.category)) throw bad({ category: "Please choose a category from the list." });
     if (next.duration_min !== null && (!Number.isInteger(next.duration_min) || next.duration_min < 5 || next.duration_min > 600)) throw bad({ duration_min: "Duration must be 5–600 minutes." });
     const [row] = await sql`update api_salon_service set show_online = ${next.show_online}, price_from = ${next.price_from}, name = ${next.name},
-        category = ${next.category}, for_whom = ${next.for_whom}, description = ${next.description}, duration_min = ${next.duration_min},
+        category = ${next.category}, for_whom = ${next.for_whom}, description = ${next.description}, duration_min = ${next.duration_min}, price_online = ${next.price_online},
         updated_at = now(), updated_by = ${user!.username}
       where id = ${id} returning id, show_online`;
     cache.delete("menu");

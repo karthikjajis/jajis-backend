@@ -674,7 +674,7 @@ async function salonServicesPage() {
           <td><a href="#" data-e="${s.id}" style="color:var(--ink);font-weight:600">${esc(s.name)}</a>${s.description ? `<div class="mute" style="font-size:12px;max-width:440px">${esc(s.description)}</div>` : ""}
             ${s.note ? `<div>${badge(s.note, /Merge|Retire|Hidden/.test(s.note) ? "b-amber" : "b-blue")}</div>` : ""}${s.in_zenoti === false ? `<div>${badge("not bookable in Zenoti", "b-red")}</div>` : ""}</td>
           <td class="mute">${esc(s.for_whom || "")}</td><td class="right">${s.duration_min ? s.duration_min + " min" : "—"}</td>
-          <td class="right">${s.price == null ? "—" : (s.price_from ? '<span class="mute">from </span>' : "") + inr(s.price)}</td>
+          <td class="right">${(s.price_online ?? s.price) == null ? "—" : (s.price_from ? '<span class="mute">from </span>' : "") + inr(s.price_online ?? s.price)}${s.price_online != null ? '<br><span class="mute" style="font-size:11px">website price · Zenoti ' + (s.price == null ? "—" : inr(s.price)) + '</span>' : ""}</td>
           <td class="right mute">${s.units_12m ?? "—"}</td><td class="mute" style="font-size:12px">${esc(s.zenoti_name)}</td></tr>`).join("")}`).join("")}</table>`
       : '<div class="empty">No services match.</div>');
     $("#list").querySelectorAll("[data-t]").forEach((b) => b.onchange = async () => {
@@ -708,6 +708,7 @@ async function salonServicesPage() {
         <div class="f full"><label>Description</label><textarea id="ed" maxlength="600">${esc(s.description || "")}</textarea></div>
         <div class="f"><label>Time (minutes)</label><input id="et" type="number" min="5" max="600" value="${s.duration_min ?? ""}"></div>
         <div class="f"><label>Price (from Zenoti)</label><input value="${s.price == null ? "—" : inr(s.price)}" disabled></div>
+        <div class="f"><label>Website price (₹)</label><input id="epo" type="number" min="1" value="${s.price_online ?? ""}" placeholder="Zenoti: ${s.price ?? "—"}"><div class="mute" style="font-size:12px;margin-top:4px">Leave empty to show the Zenoti price.</div></div>
         <div class="f full"><label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="ef2" ${s.price_from ? "checked" : ""} style="width:auto"> Show the price as “from” (depends on hair length / area)</label></div>
         <div class="f full"><label style="display:flex;gap:8px;align-items:center;font-weight:400"><input type="checkbox" id="eo" ${s.show_online ? "checked" : ""} style="width:auto"> Show on the website for online booking</label></div>
       </div><div class="actions"><button type="button" class="btn ghost" id="dc">Cancel</button><button class="btn">Save</button></div></form>`);
@@ -715,7 +716,7 @@ async function salonServicesPage() {
     $("#ef", dw).onsubmit = async (e) => {
       e.preventDefault(); const b = e.submitter; b.disabled = true;
       const body = { name: $("#en", dw).value, category: $("#ec", dw).value, for_whom: $("#ew", dw).value, description: $("#ed", dw).value,
-        duration_min: $("#et", dw).value === "" ? null : Number($("#et", dw).value), price_from: $("#ef2", dw).checked, show_online: $("#eo", dw).checked };
+        duration_min: $("#et", dw).value === "" ? null : Number($("#et", dw).value), price_from: $("#ef2", dw).checked, price_online: $("#epo", dw).value === "" ? null : Number($("#epo", dw).value), show_online: $("#eo", dw).checked };
       try { await api("/admin/salon-services/" + s.id, { method: "PATCH", body }); Object.assign(s, body); closeDrawer(); toast("Saved"); fill(); }
       catch (err) { toast(err.fields ? Object.values(err.fields).join(" ") : err.message, true); b.disabled = false; }
     };
