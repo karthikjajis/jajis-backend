@@ -265,26 +265,39 @@ function serviceTiers(svc: { name: string; category?: string; for_whom?: string 
 }
 const normName = (x: string) => String(x ?? "").toLowerCase().replace(/[^a-z ]+/g, " ").replace(/\s+/g, " ").trim();
 /** Stylists for this service, in the order to try, grouped by tier. Empty when we can't tell (then Zenoti picks). */
-async function allocationTiers(centerId: string, svc: any, date: string) {
-  const tiers = serviceTiers(svc);
-  if (!tiers) return [];
+/** Zenoti stylists for a service who actually did this kind of service (>= 3 in the last 6 months) at this branch. */
+async function qualifiedStylists(centerId: string, svc: any) {
   const [online, roles] = await Promise.all([
     stylists(centerId, svc.id),
-    sql`select staff_name, role from api_stylist_role where center_id = ${centerId} and active and role = any(${tiers})`,
+    sql`select staff_name, role, cats from api_stylist_role where center_id = ${centerId} and active`,
   ]);
-  const byName = new Map<string, string>(); // normalised billing name / first word -> role
+  // match Zenoti display names ("Ashik") to billing names ("MUHAMMAD ASHIK") by full name or any distinctive word
+  const index = new Map<string, any>(), clash = new Set<string>();
   for (const r of roles as any[]) {
     const n = normName(r.staff_name);
-    byName.set(n, r.role);
-    if (!byName.has(n.split(" ")[0])) byName.set(n.split(" ")[0], r.role);
+    for (const k of new Set([n, ...n.split(" ").filter((w) => w.length >= 3)])) {
+      if (index.has(k) && index.get(k) !== r) clash.add(k); else index.set(k, r);
+    }
   }
-  // rotate each tier by date so work is shared fairly between stylists of the same tier
+  const match = (name: string) => {
+    const n = normName(name);
+    if (index.has(n) && !clash.has(n)) return index.get(n);
+    for (const w of n.split(" ")) if (w.length >= 3 && index.has(w) && !clash.has(w)) return index.get(w);
+    return null;
+  };
+  return online
+    .map((t) => { const r = match(t.name); return { ...t, role: r?.role as string | undefined, done: Number(r?.cats?.[svc.category] ?? 0) }; })
+    .filter((t) => t.role && t.done >= 3);
+}
+async function allocationTiers(centerId: string, svc: any, date: string) {
+  const q = await qualifiedStylists(centerId, svc);
+  if (!q.length) return [];
   const day = Number(date.replace(/-/g, "")) || 0;
-  return tiers.map((role) => {
-    const list = online.filter((t) => { const n = normName(t.name); return (byName.get(n) ?? byName.get(n.split(" ")[0])) === role; });
-    const k = list.length ? day % list.length : 0;
-    return [...list.slice(k), ...list.slice(0, k)];
-  }).filter((l) => l.length);
+  const rotate = <T,>(l: T[]) => { const k = l.length ? day % l.length : 0; return [...l.slice(k), ...l.slice(0, k)]; };
+  const tiers = serviceTiers(svc);
+  // hair: gents (or ladies) stylists first, then unisex. Other services: everyone who does them, busiest-at-it first, rotated daily.
+  if (tiers) return tiers.map((role) => rotate(q.filter((t) => t.role === role))).filter((l) => l.length);
+  return [rotate([...q].sort((a, b) => b.done - a.done))];
 }
 /** Open one Zenoti booking per candidate stylist and give each time to the first stylist (in tier order) who is free then. */
 async function autoSlots(row: { center_id: string; guest_id: string; service_id: string; date: string }, tiers: { id: string; name: string }[][]) {
@@ -482,7 +495,7 @@ export function zenotiRoutes(route: RouteFn) {
     try {
       const svc = (await services(params.id)).find((s) => s.id === params.sid);
       if (!svc) throw notFound("Service not found.");
-      return json({ stylists: await stylists(params.id, params.sid) });
+      return json({ stylists: (await qualifiedStylists(params.id, svc)).map(({ id, name, gender }) => ({ id, name, gender })) });
     } catch (e) {
       if (e instanceof HttpError) throw e;
       console.error("stylists", String(e));
@@ -707,7 +720,7 @@ export function zenotiRoutes(route: RouteFn) {
     for (const c of cs) {
       const set = new Set<string>();
       for (const p of probe as any[]) {
-        try { for (const t of await stylists(c.id, p.zenoti_service_id)) { const n = normName(t.name); set.add(n); set.add(n.split(" ")[0]); } }
+        try { for (const t of await stylists(c.id, p.zenoti_service_id)) { const n = normName(t.name); set.add(n); for (const w of n.split(" ")) if (w.length >= 3) set.add(w); } }
         catch { zenotiError = "Some Zenoti checks failed, so 'online' may be incomplete."; }
       }
       online.set(c.id, set);
@@ -720,7 +733,7 @@ export function zenotiRoutes(route: RouteFn) {
         const n = normName(r.staff_name), set = online.get(r.center_id);
         return { center_id: r.center_id, staff_name: r.staff_name, role: r.role, role_locked: r.role_locked, active: r.active,
           gents_hair: r.gents_hair, ladies_hair: r.ladies_hair, total: r.total, last_billed: r.last_billed ? String(r.last_billed).slice(0, 10) : null,
-          online: set ? (set.has(n) || set.has(n.split(" ")[0])) : null };
+          online: set ? (set.has(n) || n.split(" ").some((w) => w.length >= 3 && set.has(w))) : null };
       }),
     });
   } });
