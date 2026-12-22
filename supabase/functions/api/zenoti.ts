@@ -215,6 +215,11 @@ const menuOrder = (c: string) => { const i = MENU_CATEGORIES.indexOf(c); return 
 async function menuRows(): Promise<any[]> {
   return cached("menu", 30_000, async () => [...await sql`select * from api_salon_service`]);
 }
+// Per-branch changes (api_salon_service_center): hide a service at one branch, or give it that branch's own website price.
+async function branchRows(): Promise<Map<string, any>> {
+  return cached("menu-branch", 30_000, async () => new Map(
+    (await sql`select * from api_salon_service_center`).map((r: any) => [`${r.center_id}:${r.service_id}`, r])));
+}
 
 async function services(centerId: string) {
   const raw = await rawServices(centerId);
@@ -228,12 +233,17 @@ async function services(centerId: string) {
     }).sort((a, b) => catOrder(a.category) - catOrder(b.category) || a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
   }
   const byId = new Map(rows.filter((r) => r.zenoti_service_id).map((r) => [r.zenoti_service_id, r]));
+  const branch = await branchRows();
   const out: any[] = [];
   for (const s of raw) {
     const m = byId.get(s.id);
     if (!m || !m.show_online) continue;
+    const b = branch.get(`${centerId}:${m.id}`);
+    if (b?.hidden) continue;
+    const price = b?.price_online != null ? Number(b.price_online) : m.price_online != null ? Number(m.price_online) : zPrice(s);
+    const priceFrom = b?.price_from != null ? !!b.price_from : !!m.price_from;
     out.push({ id: s.id, name: m.name, description: m.description || s.description || null, category: m.category,
-      for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price: m.price_online != null ? Number(m.price_online) : zPrice(s), price_from: !!m.price_from, _sort: m.sort ?? 0 });
+      for_whom: m.for_whom || null, duration: m.duration_min || zDuration(s), price, price_from: priceFrom, _sort: m.sort ?? 0 });
   }
   // Best-selling first: categories by total sales of their services, then services by their own sales.
   const sold = new Map<string, number>(), catSold = new Map<string, number>();
