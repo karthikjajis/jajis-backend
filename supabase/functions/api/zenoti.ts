@@ -6,7 +6,8 @@
 //   GET  /booking/centers                      -> salons that take online bookings
 //   GET  /booking/centers/:id/services         -> services, grouped by category
 //   POST /booking/code    {phone, first_name}   -> sends a 6-digit code to that number on WhatsApp
-//   POST /booking/start   {center_id, service_id, date, first_name, last_name, phone, email, therapist_gender, code}
+//   GET  /booking/centers/:id/services/:sid/stylists -> stylists who do that service (online booking enabled)
+//   POST /booking/start   {center_id, service_id, date, first_name, last_name, phone, email, therapist_gender | therapist_id, code}
 //                                              -> checks the WhatsApp code, finds/creates the guest in Zenoti,
 //                                                 opens a Zenoti booking, returns our ref + free slots for that date
 //   POST /booking/:ref/date {date}             -> slots for another date (same guest/service)
@@ -226,6 +227,26 @@ async function services(centerId: string) {
     .map(({ _sort, ...s }) => s);
 }
 
+// Stylists who do a service at a center and are switched on for online booking in Zenoti (cached 10 min).
+const NOT_A_PERSON = /manager|bridal|admin|reception|front ?office|test|trainee|warehouse|jajis|jaji's/i;
+async function stylists(centerId: string, serviceId: string): Promise<{ id: string; name: string; gender: string | null }[]> {
+  return cached(`stylists:${centerId}:${serviceId}`, 10 * 60_000, async () => {
+    const d = await z("GET", `/v1/centers/${centerId}/services/${serviceId}/therapists`);
+    const list: any[] = Array.isArray(d?.therapists) ? d.therapists : d?.therapists ? [d.therapists] : [];
+    const seen = new Set<string>();
+    return list
+      .filter((t) => t?.id && t.is_catalog_enabled !== false)
+      .map((t) => {
+        const name = String(pick(t.nick_name, t.display_name, [t.FirstName ?? t.first_name, t.last_name].filter((x: string) => x && x !== ".").join(" ")) ?? "")
+          .replace(/[\s.,]+$/, "").replace(/\s+/g, " ").trim();
+        const g = String(t.gender ?? "").toLowerCase();
+        return { id: String(t.id), name: prettyName(name), gender: g.startsWith("f") || g === "2" ? "female" : g.startsWith("m") || g === "1" ? "male" : null };
+      })
+      .filter((t) => t.name && !NOT_A_PERSON.test(t.name) && !seen.has(t.name.toLowerCase()) && seen.add(t.name.toLowerCase()))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  });
+}
+
 // ---------------------------------------------------------------- guests
 // Zenoti stores phone country as its own country id. India's id is looked up once from the centers' country,
 // else from ZENOTI_INDIA_COUNTRY_ID, else Zenoti's usual id for India (95).
@@ -268,9 +289,10 @@ async function findOrCreateGuest(center: any, p: { first_name: string; last_name
 }
 
 // ---------------------------------------------------------------- bookings
-async function openBooking(row: { center_id: string; guest_id: string; service_id: string; date: string; therapist_gender: number }, onlyCatalog = true) {
+async function openBooking(row: { center_id: string; guest_id: string; service_id: string; date: string; therapist_gender: number; therapist_id?: string | null }, onlyCatalog = true) {
   const item: any = { item: { id: row.service_id } };
-  if (row.therapist_gender) item.therapist = { Gender: row.therapist_gender };
+  if (row.therapist_id) item.therapist = { id: row.therapist_id };
+  else if (row.therapist_gender) item.therapist = { Gender: row.therapist_gender };
   const d = await z("POST", "/v1/bookings?is_double_booking_enabled=false", {
     center_id: row.center_id,
     date: row.date,
@@ -365,7 +387,7 @@ async function alertBooking(r: any) {
     const nums = [...new Set([...rows.map((x: any) => String(x.phone)), ...adminNumbers()])];
     const when = r.slot_time ? new Date(`${String(r.slot_time).slice(0, 19)}+05:30`).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : String(r.date);
     for (const n of nums) {
-      await sendTemplate(n, WA.bookingAlert, [r.center_name, r.service_name, [r.first_name, r.last_name].filter(Boolean).join(" "), `+91 ${r.phone}`, when]);
+      await sendTemplate(n, WA.bookingAlert, [r.center_name, r.therapist_name ? `${r.service_name} · with ${r.therapist_name}` : r.service_name, [r.first_name, r.last_name].filter(Boolean).join(" "), `+91 ${r.phone}`, when]);
     }
   } catch (e) { console.error("booking alert failed", String(e)); }
 }
@@ -395,6 +417,19 @@ export function zenotiRoutes(route: RouteFn) {
     if (!c) throw notFound("Salon not found.");
     try { return json({ services: await services(c.id) }); }
     catch (e) { friendly(e, "Could not load the services."); }
+  } }, { noAuth: true });
+
+  route("/booking/centers/:id/services/:sid/stylists", { GET: async ({ params }) => {
+    if (!ID_RE.test(params.id) || !ID_RE.test(params.sid)) throw notFound();
+    try {
+      const svc = (await services(params.id)).find((s) => s.id === params.sid);
+      if (!svc) throw notFound("Service not found.");
+      return json({ stylists: await stylists(params.id, params.sid) });
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      console.error("stylists", String(e));
+      return json({ stylists: [] }); // the customer can still book "any stylist"
+    }
   } }, { noAuth: true });
 
   // Step 1 of the customer details: prove the mobile number with a WhatsApp code.
@@ -435,6 +470,8 @@ export function zenotiRoutes(route: RouteFn) {
     await checkCode(phoneDigits, d.code);
     const date = checkDate(d.date);
     const gender = [0, 1, 2].includes(Number(d.therapist_gender)) ? Number(d.therapist_gender) : 0;
+    const therapistId = d.therapist_id ? String(d.therapist_id) : "";
+    if (therapistId && !ID_RE.test(therapistId)) throw bad({ detail: "Please choose a stylist again." });
     const centerId = String(d.center_id ?? ""), serviceId = String(d.service_id ?? "");
     if (!ID_RE.test(centerId) || !ID_RE.test(serviceId)) throw bad({ detail: "Please choose a salon and a service." });
 
@@ -451,12 +488,17 @@ export function zenotiRoutes(route: RouteFn) {
       const svc = (await services(center.id)).find((s) => s.id === serviceId);
       if (!svc) throw bad({ detail: "That service is not available at this salon." });
       const guestId = await findOrCreateGuest(center, { first_name: first, last_name: last, phone: normalisePhone(phoneDigits) ?? `91${phoneDigits}`, email });
-      const bookingId = await openBooking({ center_id: center.id, guest_id: guestId, service_id: svc.id, date, therapist_gender: gender });
+      let stylist: { id: string; name: string } | undefined;
+      if (therapistId) {
+        stylist = (await stylists(center.id, svc.id)).find((t) => t.id === therapistId);
+        if (!stylist) throw bad({ detail: "That stylist is not available for this service. Please choose another or 'Any stylist'." });
+      }
+      const bookingId = await openBooking({ center_id: center.id, guest_id: guestId, service_id: svc.id, date, therapist_gender: gender, therapist_id: stylist?.id ?? null });
       const s = await slotsFor(bookingId);
       const [row] = await sql`insert into api_zenoti_booking
-        (center_id, center_name, service_id, service_name, price, duration, guest_id, booking_id, first_name, last_name, phone, email, date, therapist_gender, status)
+        (center_id, center_name, service_id, service_name, price, duration, guest_id, booking_id, first_name, last_name, phone, email, date, therapist_gender, therapist_id, therapist_name, status)
         values (${center.id}, ${center.name}, ${svc.id}, ${svc.name}, ${svc.price}, ${svc.duration}, ${guestId}, ${bookingId},
-                ${first}, ${last}, ${phoneDigits}, ${email || null}, ${date}, ${gender}, 'started')
+                ${first}, ${last}, ${phoneDigits}, ${email || null}, ${date}, ${gender}, ${stylist?.id ?? null}, ${stylist?.name ?? null}, 'started')
         returning ref`;
       return json({ ref: row.ref, date, ...s });
     } catch (e) { friendly(e, "Could not check availability."); }
@@ -467,7 +509,7 @@ export function zenotiRoutes(route: RouteFn) {
     if (r.status === "confirmed") throw bad({ detail: "This appointment is already booked." });
     const date = checkDate((await body()).date);
     try {
-      const bookingId = await openBooking({ center_id: r.center_id, guest_id: r.guest_id, service_id: r.service_id, date, therapist_gender: r.therapist_gender });
+      const bookingId = await openBooking({ center_id: r.center_id, guest_id: r.guest_id, service_id: r.service_id, date, therapist_gender: r.therapist_gender, therapist_id: r.therapist_id });
       const s = await slotsFor(bookingId);
       await sql`update api_zenoti_booking set booking_id = ${bookingId}, date = ${date}, updated_at = now() where ref = ${r.ref}`;
       return json({ ref: r.ref, date, ...s });
@@ -593,6 +635,7 @@ function confirmedJson(r: any) {
   return {
     ref: r.ref, status: r.status,
     center: r.center_name, service: r.service_name, price: r.price === null ? null : Number(r.price), duration: r.duration,
+    stylist: r.therapist_name ?? null,
     date: String(r.date).slice(0, 10), slot_time: r.slot_time,
     name: `${r.first_name} ${r.last_name ?? ""}`.trim(), phone: r.phone, email: r.email,
     appointment_id: r.appointment_id, invoice_id: r.invoice_id,
