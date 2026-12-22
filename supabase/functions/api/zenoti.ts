@@ -428,7 +428,8 @@ async function findOrCreateGuest(center: any, p: { first_name: string; last_name
 // ---------------------------------------------------------------- bookings
 async function openBooking(row: { center_id: string; guest_id: string; service_id: string; date: string; therapist_gender: number; therapist_id?: string | null }, onlyCatalog = true) {
   const item: any = { item: { id: row.service_id } };
-  if (row.therapist_id) item.therapist = { id: row.therapist_id };
+  // Zenoti rejects a therapist without a gender ("gender is mandatory"); 0 = any
+  if (row.therapist_id) item.therapist = { id: row.therapist_id, Gender: row.therapist_gender || 0 };
   else if (row.therapist_gender) item.therapist = { Gender: row.therapist_gender };
   const d = await z("POST", "/v1/bookings?is_double_booking_enabled=false", {
     center_id: row.center_id,
